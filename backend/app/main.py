@@ -1,0 +1,45 @@
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from .api import data, factors, strategies
+from .config import settings
+from .db import Base, SessionLocal, engine
+from .services import backtest_engine, factor_service
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    try:
+        factor_service.seed_qlib_factors(db)
+        factor_service.seed_tdx_factors(db)
+        backtest_engine.ensure_default_strategy(db)
+    except Exception:
+        import logging
+
+        logging.exception("startup seed failed")
+        db.rollback()
+    finally:
+        db.close()
+    yield
+
+
+app = FastAPI(title=settings.app_name, lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(data.router)
+app.include_router(factors.router)
+app.include_router(strategies.router)
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "app": settings.app_name}
