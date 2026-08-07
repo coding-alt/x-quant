@@ -65,6 +65,7 @@ class BacktestRun(Base):
     metrics_json: Mapped[str] = mapped_column(Text, default="{}")
     equity_json: Mapped[str] = mapped_column(Text, default="[]")
     holdings_json: Mapped[str] = mapped_column(Text, default="[]")
+    trades_json: Mapped[str] = mapped_column(Text, default="[]")
     error: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 

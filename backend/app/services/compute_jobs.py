@@ -217,6 +217,8 @@ def _run_backtest_job(job_id: int, strategy_id: int, params: dict) -> None:
             "metrics": json.loads(run.metrics_json or "{}"),
             "equity": json.loads(run.equity_json or "[]"),
             "holdings": json.loads(run.holdings_json or "[]"),
+            "trades": json.loads(getattr(run, "trades_json", None) or "[]"),
+            "params": json.loads(run.params_json or "{}"),
         }
         status = "done" if run.status == "done" else "failed"
         _set_progress(

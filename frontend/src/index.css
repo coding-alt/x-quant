@@ -262,6 +262,10 @@ a {
   margin-bottom: 16px;
 }
 
+.kpis.kpis-6 {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
 .card {
   background: linear-gradient(180deg, var(--panel), var(--bg2));
   border: 1px solid var(--border);
@@ -546,6 +550,24 @@ a {
   border-color: var(--accent);
 }
 
+.bt-range.ant-picker {
+  background: var(--panel2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  min-width: 280px;
+  height: 38px;
+}
+
+.bt-range.ant-picker .ant-picker-input > input {
+  color: var(--text);
+  font-size: 13px;
+}
+
+.bt-range.ant-picker .ant-picker-separator,
+.bt-range.ant-picker .ant-picker-suffix {
+  color: var(--muted);
+}
+
 .muted {
   color: var(--muted);
 }
@@ -583,6 +605,21 @@ table.data th {
 
 table.data tbody tr:hover {
   background: var(--panel2);
+}
+
+.ret-up {
+  color: var(--up);
+  font-variant-numeric: tabular-nums;
+}
+
+.ret-dn {
+  color: var(--down);
+  font-variant-numeric: tabular-nums;
+}
+
+.rowcard.hist.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel2));
 }
 
 .tag {
@@ -634,13 +671,46 @@ table.data tbody tr:hover {
   background: var(--panel2);
 }
 
-.progress-panel .ph {
+.progress-panel.collapsed {
+  padding: 10px 14px;
+}
+
+.progress-panel .ph,
+.progress-toggle {
   display: flex;
   justify-content: space-between;
   gap: 12px;
   align-items: center;
   margin-bottom: 10px;
   font-size: 13px;
+}
+
+.progress-toggle {
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  padding: 0;
+  font: inherit;
+}
+
+.progress-panel.collapsed .progress-toggle {
+  margin-bottom: 0;
+}
+
+.progress-toggle .ph-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.progress-toggle .collapse-hint {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 500;
 }
 
 .progress-panel .ph .stage {
@@ -703,7 +773,8 @@ table.data tbody tr:hover {
 }
 
 @media (max-width: 1100px) {
-  .kpis {
+  .kpis,
+  .kpis.kpis-6 {
     grid-template-columns: repeat(2, 1fr);
   }
   .grid-2 {
@@ -711,5 +782,11 @@ table.data tbody tr:hover {
   }
   .sidebar {
     display: none;
+  }
+}
+
+@media (min-width: 1101px) and (max-width: 1280px) {
+  .kpis.kpis-6 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }

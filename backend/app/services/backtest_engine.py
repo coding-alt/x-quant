@@ -25,6 +25,7 @@ class Metrics:
     sharpe: float
     win_rate: float
     turnover: float
+    trade_count: int = 0
 
 
 def _noop_progress(percent: int, stage: str, message: str) -> None:
@@ -179,9 +180,32 @@ def run_topk_backtest(
     capital = 1.0
     equity = []
     holdings_log = []
+    trades: list[dict] = []
+    # symbol -> {buy_date, buy_price}
+    open_pos: dict[str, dict] = {}
     prev_weights = pd.Series(dtype=float)
     rets = []
     turnovers = []
+
+    def _close_trade(sym: str, sell_date, sell_price: float) -> None:
+        pos = open_pos.pop(sym, None)
+        if not pos:
+            return
+        buy_px = float(pos["buy_price"])
+        if buy_px <= 0 or not np.isfinite(sell_price) or sell_price <= 0:
+            ret = 0.0
+        else:
+            ret = float(sell_price / buy_px - 1.0)
+        trades.append(
+            {
+                "symbol": sym,
+                "buy_date": pos["buy_date"],
+                "sell_date": str(pd.Timestamp(sell_date).date()),
+                "buy_price": buy_px,
+                "sell_price": float(sell_price),
+                "return": ret,
+            }
+        )
 
     total_steps = max(len(dates) - 1, 1)
     for i, dt in enumerate(dates[:-1]):
@@ -200,9 +224,31 @@ def run_topk_backtest(
                 - prev_weights.reindex(w.index.union(prev_weights.index)).fillna(0)
             ).abs().sum() / 2
             cost = turnover * (cost_bps / 10000.0)
+
+            # 调仓日：卖出不再持有的标的（以当日收盘价结算）
+            new_set = set(picks)
+            for sym in list(open_pos.keys()):
+                if sym not in new_set:
+                    px = prices.at[dt, sym] if sym in prices.columns else np.nan
+                    if pd.notna(px):
+                        _close_trade(sym, dt, float(px))
+                    else:
+                        open_pos.pop(sym, None)
+
+            # 买入新增标的（以次日开盘近似：用次日收盘，与净值路径一致）
+            entry_dt = dates[i + 1]
+            entry_date = str(pd.Timestamp(entry_dt).date())
+            for sym in picks:
+                if sym in open_pos:
+                    continue
+                px = prices.at[entry_dt, sym] if sym in prices.columns else np.nan
+                if pd.isna(px) or float(px) <= 0:
+                    continue
+                open_pos[sym] = {"buy_date": entry_date, "buy_price": float(px)}
+
             prev_weights = w
             turnovers.append(turnover)
-            holdings_log.append({"date": str(dt.date()), "holdings": picks})
+            holdings_log.append({"date": str(pd.Timestamp(dt).date()), "holdings": picks})
         else:
             cost = 0.0
             turnovers.append(0.0)
@@ -222,6 +268,24 @@ def run_topk_backtest(
         rets.append(day_ret)
         equity.append({"date": str(dates[i + 1].date()), "equity": capital})
 
+    # 期末平仓
+    last_dt = dates[-1]
+    for sym in list(open_pos.keys()):
+        px = prices.at[last_dt, sym] if sym in prices.columns else np.nan
+        if pd.notna(px):
+            _close_trade(sym, last_dt, float(px))
+
+    # 补名称
+    syms = list({t["symbol"] for t in trades})
+    name_map = {}
+    if syms:
+        name_map = {
+            r.symbol: ((r.name or "").replace(" ", "") or r.symbol)
+            for r in db.query(Instrument).filter(Instrument.symbol.in_(syms)).all()
+        }
+    for t in trades:
+        t["name"] = name_map.get(t["symbol"], t["symbol"])
+
     progress(95, "metrics", "汇总绩效指标…")
     rets_arr = np.asarray(rets, dtype=float)
     eq = np.asarray([e["equity"] for e in equity], dtype=float)
@@ -237,6 +301,7 @@ def run_topk_backtest(
         sharpe=sharpe,
         win_rate=float((rets_arr > 0).mean()) if len(rets_arr) else 0.0,
         turnover=float(np.mean(turnovers)) if turnovers else 0.0,
+        trade_count=len(trades),
     )
 
     run = BacktestRun(
@@ -245,12 +310,13 @@ def run_topk_backtest(
         params_json=json.dumps({"start": start, "end": end, "cost_bps": cost_bps, **cfg}, ensure_ascii=False),
         metrics_json=json.dumps(asdict(metrics), ensure_ascii=False),
         equity_json=json.dumps(equity, ensure_ascii=False),
-        holdings_json=json.dumps(holdings_log[-50:], ensure_ascii=False),
+        holdings_json=json.dumps(holdings_log[-80:], ensure_ascii=False),
+        trades_json=json.dumps(trades, ensure_ascii=False),
     )
     db.add(run)
     db.commit()
     db.refresh(run)
-    progress(99, "save", f"结果已保存 · 年化 {ann:.2%} · 回撤 {dd:.2%}")
+    progress(99, "save", f"结果已保存 · 年化 {ann:.2%} · 回撤 {dd:.2%} · 交易 {len(trades)} 笔")
     return run
 
 

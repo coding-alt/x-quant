@@ -5,13 +5,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .api import data, factors, strategies
 from .config import settings
-from .db import Base, SessionLocal, engine
+from .db import Base, SessionLocal, engine, ensure_schema
 from .services import backtest_engine, factor_service
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
+    ensure_schema()
     db = SessionLocal()
     try:
         factor_service.seed_qlib_factors(db)

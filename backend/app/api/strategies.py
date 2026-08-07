@@ -176,8 +176,15 @@ def latest_backtest(db: Session = Depends(get_db)):
     return _backtest_dict(db, run)
 
 
-def _backtest_dict(db: Session, run: BacktestRun) -> dict:
+def _backtest_dict(db: Session, run: BacktestRun, *, trades_limit: int | None = None) -> dict:
     holdings = json.loads(run.holdings_json or "[]")
+    trades = json.loads(getattr(run, "trades_json", None) or "[]")
+    if not isinstance(trades, list):
+        trades = []
+    trade_count = len(trades)
+    if trades_limit is not None:
+        trades = trades[:trades_limit]
+
     last_holdings_picks: list[dict] = []
     if holdings:
         last = holdings[-1] if isinstance(holdings[-1], dict) else {}
@@ -199,14 +206,25 @@ def _backtest_dict(db: Session, run: BacktestRun) -> dict:
                 }
                 for i, s in enumerate(symbols)
             ]
+
+    strategy = db.get(StrategyDef, run.strategy_id)
+    params = json.loads(run.params_json or "{}")
+    metrics = json.loads(run.metrics_json or "{}")
+    if "trade_count" not in metrics:
+        metrics["trade_count"] = trade_count
+
     return {
         "id": run.id,
         "strategy_id": run.strategy_id,
+        "strategy_name": strategy.name if strategy else f"#{run.strategy_id}",
         "status": run.status,
         "error": run.error,
-        "metrics": json.loads(run.metrics_json or "{}"),
+        "params": params,
+        "metrics": metrics,
         "equity": json.loads(run.equity_json or "[]"),
         "holdings": holdings,
+        "trades": trades,
+        "trade_count": trade_count,
         "last_holdings_picks": last_holdings_picks,
         "created_at": run.created_at,
     }
@@ -246,7 +264,7 @@ def overview(db: Session = Depends(get_db)):
         .first()
     )
     screen = latest_screen(db)
-    backtest = _backtest_dict(db, bt_row) if bt_row else None
+    backtest = _backtest_dict(db, bt_row, trades_limit=0) if bt_row else None
     picks = (screen or {}).get("picks") if screen else None
     if not picks and backtest:
         picks = backtest.get("last_holdings_picks") or []
@@ -266,20 +284,41 @@ def get_backtest(run_id: int, db: Session = Depends(get_db)):
     return _backtest_dict(db, run)
 
 
+@router.delete("/backtest/{run_id}")
+def delete_backtest(run_id: int, db: Session = Depends(get_db)):
+    run = db.get(BacktestRun, run_id)
+    if not run:
+        raise HTTPException(404, "回测不存在")
+    db.delete(run)
+    db.commit()
+    return {"ok": True, "id": run_id}
+
+
 @router.get("/backtest")
-def list_backtests(db: Session = Depends(get_db), limit: int = 20):
+def list_backtests(db: Session = Depends(get_db), limit: int = 30):
     rows = db.query(BacktestRun).order_by(BacktestRun.id.desc()).limit(limit).all()
-    return [
-        {
-            "id": r.id,
-            "strategy_id": r.strategy_id,
-            "status": r.status,
-            "metrics": json.loads(r.metrics_json or "{}"),
-            "created_at": r.created_at,
-            "error": r.error,
-        }
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        strategy = db.get(StrategyDef, r.strategy_id)
+        metrics = json.loads(r.metrics_json or "{}")
+        params = json.loads(r.params_json or "{}")
+        trades = json.loads(getattr(r, "trades_json", None) or "[]")
+        if not isinstance(trades, list):
+            trades = []
+        out.append(
+            {
+                "id": r.id,
+                "strategy_id": r.strategy_id,
+                "strategy_name": strategy.name if strategy else f"#{r.strategy_id}",
+                "status": r.status,
+                "metrics": metrics,
+                "params": params,
+                "trade_count": int(metrics.get("trade_count") or len(trades)),
+                "created_at": r.created_at,
+                "error": r.error,
+            }
+        )
+    return out
 
 
 @router.post("/screen")

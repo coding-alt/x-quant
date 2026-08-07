@@ -33,3 +33,11 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
+
+
+def ensure_schema() -> None:
+    """SQLite 轻量迁移：为已有表补齐新增列。"""
+    with engine.begin() as conn:
+        cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(backtest_runs)").fetchall()}
+        if cols and "trades_json" not in cols:
+            conn.exec_driver_sql("ALTER TABLE backtest_runs ADD COLUMN trades_json TEXT DEFAULT '[]'")

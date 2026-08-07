@@ -8,8 +8,9 @@ import {
   ResponsiveContainer,
   CartesianGrid,
 } from "recharts";
-import { App as AntApp, Select } from "antd";
-import { api, type BacktestRun, type ComputeJob, type DataStats, type Factor, type Metrics, type OverviewData, type Strategy, type SyncJob } from "./api";
+import { App as AntApp, DatePicker, Select } from "antd";
+import dayjs, { type Dayjs } from "dayjs";
+import { api, type BacktestListItem, type BacktestRun, type BacktestTrade, type ComputeJob, type DataStats, type Factor, type Metrics, type OverviewData, type Strategy, type SyncJob } from "./api";
 import { useThemeMode } from "./theme";
 import {
   directionLabel,
@@ -75,12 +76,16 @@ export default function App() {
   const [equity, setEquity] = useState<{ date: string; equity: number }[]>([]);
   const [metrics, setMetrics] = useState<Metrics>({});
   const [lastBacktest, setLastBacktest] = useState<BacktestRun | null>(null);
+  const [backtestHistory, setBacktestHistory] = useState<BacktestListItem[]>([]);
+  const [trades, setTrades] = useState<BacktestTrade[]>([]);
+  const [btRange, setBtRange] = useState<[Dayjs, Dayjs] | null>(null);
   const [picks, setPicks] = useState<{ symbol: string; name?: string; trade_date: string; score: number }[]>([]);
   const [factorQ, setFactorQ] = useState("");
   const [selectedStrategy, setSelectedStrategy] = useState<number | undefined>();
   const [syncJob, setSyncJob] = useState<SyncJob | null>(null);
   const [computeJob, setComputeJob] = useState<ComputeJob | null>(null);
   const [taskKind, setTaskKind] = useState<"backtest" | "screen" | null>(null);
+  const [progressCollapsed, setProgressCollapsed] = useState(false);
   const [editingStrategyId, setEditingStrategyId] = useState<number | null>(null);
   const [strategyForm, setStrategyForm] = useState({
     name: "",
@@ -238,14 +243,59 @@ export default function App() {
     };
   }, [factorCatalog, factorTab, factorQ]);
 
+  const applyBacktestResult = (bt: BacktestRun) => {
+    setLastBacktest(bt);
+    setMetrics(bt.metrics || {});
+    setEquity(bt.equity || []);
+    setTrades(bt.trades || []);
+    if (bt.strategy_id) setSelectedStrategy(bt.strategy_id);
+    const p = bt.params || {};
+    if (p.start && p.end) {
+      setBtRange([dayjs(p.start), dayjs(p.end)]);
+    }
+  };
+
+  const loadBacktestHistory = async () => {
+    const { data } = await api.get<BacktestListItem[]>("/backtest", { params: { limit: 30 } });
+    setBacktestHistory(data || []);
+  };
+
+  const viewBacktest = async (id: number) => {
+    try {
+      const { data } = await api.get<BacktestRun>(`/backtest/${id}`);
+      applyBacktestResult(data);
+      message.success(`已加载回测 #${id}`);
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || String(e));
+    }
+  };
+
+  const deleteBacktest = async (id: number) => {
+    if (!window.confirm(`确认删除回测 #${id}？`)) return;
+    try {
+      await api.delete(`/backtest/${id}`);
+      message.success(`已删除 #${id}`);
+      if (lastBacktest?.id === id) {
+        setLastBacktest(null);
+        setEquity([]);
+        setMetrics({});
+        setTrades([]);
+      }
+      await loadBacktestHistory();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || String(e));
+    }
+  };
+
   const refresh = async () => {
-    const [ov, st, inst, catalog] = await Promise.all([
+    const [ov, st, inst, catalog, hist] = await Promise.all([
       api.get<OverviewData>("/overview"),
       api.get<Strategy[]>("/strategies"),
       api.get<{ total: number; items: { symbol: string; name: string; market?: string }[] }>("/data/instruments", {
         params: { limit: 50, q: instrumentQ || undefined },
       }),
       api.get<Factor[]>("/factors", { params: { limit: 2000 } }),
+      api.get<BacktestListItem[]>("/backtest", { params: { limit: 30 } }).catch(() => ({ data: [] as BacktestListItem[] })),
     ]);
     const overview = ov.data;
     setStats(overview.stats);
@@ -254,19 +304,33 @@ export default function App() {
     setStrategies(st.data);
     setInstruments(inst.data.items || []);
     setInstrumentTotal(inst.data.total || 0);
+    setBacktestHistory(hist.data || []);
+
+    // 回测区间默认：数据末日往前 2 年（夹在可用区间内）
+    if (overview.stats?.date_min && overview.stats?.date_max) {
+      setBtRange((prev) => {
+        if (prev) return prev;
+        const min = dayjs(overview.stats.date_min);
+        const max = dayjs(overview.stats.date_max);
+        const start = max.subtract(2, "year").isAfter(min) ? max.subtract(2, "year") : min;
+        return [start, max];
+      });
+    }
 
     const bt = overview.backtest;
     if (bt && bt.status === "done") {
-      setLastBacktest(bt);
-      setMetrics(bt.metrics || {});
-      setEquity(bt.equity || []);
+      // overview 可能不含 trades，再拉详情
+      try {
+        const { data: full } = await api.get<BacktestRun>(`/backtest/${bt.id}`);
+        applyBacktestResult(full);
+      } catch {
+        applyBacktestResult(bt);
+      }
+    } else if (!selectedStrategy && st.data.length) {
+      setSelectedStrategy(st.data[0].id);
     }
     if (overview.picks?.length) {
       setPicks(overview.picks);
-    }
-    if (!selectedStrategy) {
-      if (bt?.strategy_id) setSelectedStrategy(bt.strategy_id);
-      else if (st.data.length) setSelectedStrategy(st.data[0].id);
     }
   };
 
@@ -468,22 +532,25 @@ export default function App() {
       setLoading(false);
       if (data.status === "done") {
         if (kind === "backtest") {
-          setMetrics(data.result?.metrics || {});
-          setEquity(data.result?.equity || []);
-          if (data.result?.run_id) {
-            setLastBacktest({
-              id: data.result.run_id,
-              strategy_id: data.strategy_id || selectedStrategy || 0,
-              status: "done",
-              metrics: data.result.metrics || {},
-              equity: data.result.equity || [],
-              created_at: data.finished_at || new Date().toISOString(),
-            });
+          const runId = data.result?.run_id;
+          if (runId) {
+            try {
+              const { data: full } = await api.get<BacktestRun>(`/backtest/${runId}`);
+              applyBacktestResult(full);
+            } catch {
+              setMetrics(data.result?.metrics || {});
+              setEquity(data.result?.equity || []);
+              setTrades((data.result?.trades as BacktestTrade[]) || []);
+            }
           } else {
+            setMetrics(data.result?.metrics || {});
+            setEquity(data.result?.equity || []);
+            setTrades((data.result?.trades as BacktestTrade[]) || []);
             api.get<BacktestRun | null>("/backtest/latest").then(({ data: bt }) => {
-              if (bt) setLastBacktest(bt);
+              if (bt) applyBacktestResult(bt);
             });
           }
+          await loadBacktestHistory();
           message.success("回测完成");
         } else {
           setPicks(data.result?.picks || []);
@@ -492,16 +559,26 @@ export default function App() {
       } else {
         message.error(data.error || data.progress?.message || "任务失败");
       }
+      // 结束后收起并清空进度面板，刷新后也不会残留
+      setComputeJob(null);
+      setTaskKind(null);
     };
     await tick();
   };
 
   const runBacktest = async () => {
     if (!selectedStrategy) return message.warning("请选择策略");
+    if (!btRange?.[0] || !btRange?.[1]) return message.warning("请选择回测起止日期");
+    if (btRange[0].isAfter(btRange[1])) return message.warning("开始日期不能晚于结束日期");
     setLoading(true);
     setComputeJob(null);
+    setProgressCollapsed(false);
     try {
-      const { data } = await api.post("/backtest/run", { strategy_id: selectedStrategy });
+      const { data } = await api.post("/backtest/run", {
+        strategy_id: selectedStrategy,
+        start: btRange[0].format("YYYY-MM-DD"),
+        end: btRange[1].format("YYYY-MM-DD"),
+      });
       message.info(data.message || `回测任务 #${data.job_id} 已启动`);
       if (data.job_id) await pollComputeJob(data.job_id, "backtest");
       else setLoading(false);
@@ -515,6 +592,7 @@ export default function App() {
     if (!selectedStrategy) return message.warning("请选择策略");
     setLoading(true);
     setComputeJob(null);
+    setProgressCollapsed(false);
     try {
       const { data } = await api.post("/screen", { strategy_id: selectedStrategy, limit: 10 });
       message.info(data.message || `选股任务 #${data.job_id} 已启动`);
@@ -528,24 +606,41 @@ export default function App() {
 
   const ProgressBox = ({ title }: { title: string }) => {
     if (!computeJob || !taskKind) return null;
+    // 仅运行中展示；完成后已清空，刷新也不会出现
+    if (computeJob.status === "done" || computeJob.status === "failed") return null;
     if (taskKind === "backtest" && page !== "backtest" && page !== "overview") return null;
     if (taskKind === "screen" && page !== "screen" && page !== "overview") return null;
     const p = computeJob.progress || {};
     const percent = p.percent ?? 0;
     return (
-      <div className="progress-panel">
-        <div className="ph">
+      <div className={`progress-panel ${progressCollapsed ? "collapsed" : ""}`}>
+        <button
+          type="button"
+          className="ph progress-toggle"
+          onClick={() => setProgressCollapsed((v) => !v)}
+          title={progressCollapsed ? "展开进度" : "收起进度"}
+        >
           <span>
             {title} · 任务 #{computeJob.id}
             <span className="stage"> · {p.stage || computeJob.status}</span>
+            {progressCollapsed ? (
+              <span className="muted2"> · {percent}% · {p.message || "处理中…"}</span>
+            ) : null}
           </span>
-          <strong>{percent}%</strong>
-        </div>
-        <div className="progress-track">
-          <i style={{ width: `${percent}%` }} />
-        </div>
-        <div className="progress-msg">{p.message || "处理中…"}</div>
-        {!!p.logs?.length && <div className="progress-logs">{p.logs.slice(-12).join("\n")}</div>}
+          <span className="ph-right">
+            <strong>{percent}%</strong>
+            <span className="collapse-hint">{progressCollapsed ? "展开" : "收起"}</span>
+          </span>
+        </button>
+        {!progressCollapsed && (
+          <>
+            <div className="progress-track">
+              <i style={{ width: `${percent}%` }} />
+            </div>
+            <div className="progress-msg">{p.message || "处理中…"}</div>
+            {!!p.logs?.length && <div className="progress-logs">{p.logs.slice(-12).join("\n")}</div>}
+          </>
+        )}
       </div>
     );
   };
@@ -1058,66 +1153,171 @@ export default function App() {
           )}
 
           {page === "backtest" && (
-            <div className="card">
-              <h3>
-                <span className="ac" />
-                运行回测
-                {lastBacktest && (
-                  <span className="muted2" style={{ fontSize: 12, fontWeight: 400, marginLeft: 10 }}>
-                    上次结果 #{lastBacktest.id}
-                    {(() => {
-                      const sn = strategies.find((s) => s.id === lastBacktest.strategy_id)?.name;
-                      return sn ? ` · ${sn}` : "";
-                    })()}
-                    {lastBacktest.created_at
-                      ? ` · ${String(lastBacktest.created_at).replace("T", " ").slice(0, 19)}`
-                      : ""}
-                  </span>
+            <>
+              <div className="card" style={{ marginBottom: 14 }}>
+                <h3>
+                  <span className="ac" />
+                  运行回测
+                  {lastBacktest && (
+                    <span className="muted2" style={{ fontSize: 12, fontWeight: 400, marginLeft: 10 }}>
+                      当前查看 #{lastBacktest.id}
+                      {lastBacktest.strategy_name ? ` · ${lastBacktest.strategy_name}` : ""}
+                      {lastBacktest.created_at
+                        ? ` · ${String(lastBacktest.created_at).replace("T", " ").slice(0, 19)}`
+                        : ""}
+                    </span>
+                  )}
+                </h3>
+                <div className="toolbar">
+                  <select
+                    className="select"
+                    value={selectedStrategy || ""}
+                    onChange={(e) => setSelectedStrategy(Number(e.target.value))}
+                  >
+                    {strategies.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <DatePicker.RangePicker
+                    className="bt-range"
+                    value={btRange}
+                    onChange={(v) => setBtRange(v as [Dayjs, Dayjs] | null)}
+                    allowClear={false}
+                    format="YYYY-MM-DD"
+                    placeholder={["开始日期", "结束日期"]}
+                    disabledDate={(d) => {
+                      if (!d) return false;
+                      if (stats?.date_min && d.isBefore(dayjs(stats.date_min), "day")) return true;
+                      if (stats?.date_max && d.isAfter(dayjs(stats.date_max), "day")) return true;
+                      return false;
+                    }}
+                  />
+                  <button className="btn" disabled={loading} onClick={runBacktest}>
+                    {loading && taskKind === "backtest" ? "回测中…" : "运行回测"}
+                  </button>
+                </div>
+                {stats?.date_min && stats?.date_max && (
+                  <div className="muted2" style={{ fontSize: 12, marginTop: 0, marginBottom: 8 }}>
+                    行情可用区间：{String(stats.date_min).slice(0, 10)} ~ {String(stats.date_max).slice(0, 10)}
+                  </div>
                 )}
-              </h3>
-              <div className="toolbar">
-                <select
-                  className="select"
-                  value={selectedStrategy || ""}
-                  onChange={(e) => setSelectedStrategy(Number(e.target.value))}
-                >
-                  {strategies.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
-                <button className="btn" disabled={loading} onClick={runBacktest}>
-                  {loading && taskKind === "backtest" ? "回测中…" : "运行回测"}
-                </button>
-              </div>
-              <ProgressBox title="回测执行进度" />
-              <div className="kpis" style={{ marginTop: 8 }}>
-                <div className="card kpi">
-                  <div className="k">总收益</div>
-                  <div className="v">{pct(metrics.total_return)}</div>
+                <ProgressBox title="回测执行进度" />
+                <div className="kpis kpis-6" style={{ marginTop: 8 }}>
+                  <div className="card kpi">
+                    <div className="k">总收益</div>
+                    <div className="v">{pct(metrics.total_return)}</div>
+                  </div>
+                  <div className="card kpi">
+                    <div className="k">年化</div>
+                    <div className={`v ${metrics.annual_return != null ? "up" : ""}`}>{pct(metrics.annual_return)}</div>
+                  </div>
+                  <div className="card kpi">
+                    <div className="k">夏普</div>
+                    <div className="v">{num(metrics.sharpe)}</div>
+                  </div>
+                  <div className="card kpi">
+                    <div className="k">最大回撤</div>
+                    <div className="v">{pct(metrics.max_drawdown)}</div>
+                  </div>
+                  <div className="card kpi">
+                    <div className="k">胜率</div>
+                    <div className="v">{pct(metrics.win_rate)}</div>
+                  </div>
+                  <div className="card kpi">
+                    <div className="k">交易次数</div>
+                    <div className="v">{fmtInt(metrics.trade_count ?? trades.length)}</div>
+                  </div>
                 </div>
-                <div className="card kpi">
-                  <div className="k">年化</div>
-                  <div className={`v ${metrics.annual_return != null ? "up" : ""}`}>{pct(metrics.annual_return)}</div>
-                </div>
-                <div className="card kpi">
-                  <div className="k">最大回撤</div>
-                  <div className="v">{pct(metrics.max_drawdown)}</div>
-                </div>
-                <div className="card kpi">
-                  <div className="k">Sharpe</div>
-                  <div className="v">{num(metrics.sharpe)}</div>
-                </div>
-                <div className="card kpi">
-                  <div className="k">胜率</div>
-                  <div className="v">{pct(metrics.win_rate)}</div>
+                <div className="chart-stack" style={{ marginTop: 8 }}>
+                  {renderEquityCharts("运行回测后展示净值与回撤")}
                 </div>
               </div>
-              <div className="chart-stack" style={{ marginTop: 8 }}>
-                {renderEquityCharts("运行回测后展示净值与回撤")}
+
+              <div className="grid-2" style={{ marginBottom: 14 }}>
+                <div className="card">
+                  <h3>
+                    <span className="ac" />
+                    回测历史
+                  </h3>
+                  {backtestHistory.length ? (
+                    backtestHistory.map((h) => {
+                      const active = lastBacktest?.id === h.id;
+                      return (
+                        <div className={`rowcard hist ${active ? "active" : ""}`} key={h.id}>
+                          <div className="col" style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontWeight: 600 }}>
+                              #{h.id} {h.strategy_name || "策略"}
+                            </div>
+                            <div className="muted2" style={{ fontSize: 12, marginTop: 3 }}>
+                              {h.created_at ? String(h.created_at).replace("T", " ").slice(0, 19) : "—"}
+                              {" · "}
+                              年化 {pct(h.metrics?.annual_return)}
+                              {h.params?.start && h.params?.end
+                                ? ` · ${String(h.params.start).slice(0, 10)}~${String(h.params.end).slice(0, 10)}`
+                                : ""}
+                            </div>
+                          </div>
+                          <div className="col fac-actions">
+                            <button type="button" className="btn ghost sm" onClick={() => viewBacktest(h.id)}>
+                              查看
+                            </button>
+                            <button type="button" className="btn ghost sm danger" onClick={() => deleteBacktest(h.id)}>
+                              删除
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <div className="empty">暂无历史回测</div>
+                  )}
+                </div>
+
+                <div className="card">
+                  <h3>
+                    <span className="ac" />
+                    交易明细（前 100 笔）
+                    <span className="muted2" style={{ fontSize: 12, fontWeight: 400, marginLeft: 8 }}>
+                      共 {fmtInt(metrics.trade_count ?? trades.length)} 笔
+                    </span>
+                  </h3>
+                  {trades.length ? (
+                    <div className="table-wrap">
+                      <table className="data">
+                        <thead>
+                          <tr>
+                            <th>代码</th>
+                            <th>名称</th>
+                            <th>买入日</th>
+                            <th>卖出日</th>
+                            <th>收益</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {trades.slice(0, 100).map((t, i) => (
+                            <tr key={`${t.symbol}-${t.buy_date}-${i}`}>
+                              <td className="mono">{t.symbol}</td>
+                              <td>{t.name || "—"}</td>
+                              <td className="muted">{t.buy_date}</td>
+                              <td className="muted">{t.sell_date}</td>
+                              <td className={t.return >= 0 ? "ret-up" : "ret-dn"}>{pct(t.return)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="empty">
+                      {lastBacktest
+                        ? "该次回测无交易明细（旧结果需重新运行）"
+                        : "运行回测后展示交易明细"}
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
+            </>
           )}
 
           {page === "screen" && (
