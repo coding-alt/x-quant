@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,11 +7,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from .api import data, factors, strategies
 from .config import settings
 from .db import Base, SessionLocal, engine, ensure_schema
+from .logging_setup import setup_logging
 from .services import backtest_engine, factor_service
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    setup_logging()
     Base.metadata.create_all(bind=engine)
     ensure_schema()
     db = SessionLocal()
@@ -19,12 +24,11 @@ async def lifespan(_: FastAPI):
         factor_service.seed_tdx_factors(db)
         backtest_engine.ensure_default_strategy(db)
     except Exception:
-        import logging
-
-        logging.exception("startup seed failed")
+        logger.exception("startup seed failed")
         db.rollback()
     finally:
         db.close()
+    logger.info("app ready on %s:%s", settings.host, settings.port)
     yield
 
 

@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   LineChart,
   Line,
@@ -7,11 +7,14 @@ import {
   Tooltip,
   ResponsiveContainer,
   CartesianGrid,
+  Legend,
 } from "recharts";
-import { App as AntApp, DatePicker, Select } from "antd";
+import { App as AntApp, DatePicker, Drawer, Select, Spin } from "antd";
+import { CloseOutlined, DeleteOutlined, EditOutlined, EyeOutlined } from "@ant-design/icons";
 import dayjs, { type Dayjs } from "dayjs";
 import { api, type BacktestListItem, type BacktestRun, type BacktestTrade, type ComputeJob, type DataStats, type Factor, type Metrics, type OverviewData, type Strategy, type SyncJob } from "./api";
 import { useThemeMode } from "./theme";
+import { QuoteKlineChart } from "./QuoteKlineChart";
 import {
   directionLabel,
   factorDescription,
@@ -21,6 +24,30 @@ import {
 } from "./factorMeta";
 
 type Page = "overview" | "screen" | "backtest" | "strategies" | "factors" | "data";
+
+const DEFAULT_BENCHMARK = "000300.SH";
+const HIST_PAGE_SIZE = 8;
+const STOCK_PAGE_SIZE = 50;
+
+type QuoteBar = {
+  trade_date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  source?: string;
+};
+
+type QuoteTarget = { symbol: string; name: string; market?: string; kind?: string };
+type QuoteRangeKey = "1y" | "2y" | "5y" | "all";
+
+const QUOTE_RANGES: { key: QuoteRangeKey; label: string }[] = [
+  { key: "1y", label: "近1年" },
+  { key: "2y", label: "近2年" },
+  { key: "5y", label: "近5年" },
+  { key: "all", label: "全部" },
+];
 
 const NAV: { key: Page; label: string; icon: string }[] = [
   { key: "overview", label: "概览", icon: "◎" },
@@ -37,7 +64,7 @@ const PAGE_META: Record<Page, { title: string; sub: string }> = {
   backtest: { title: "回测分析", sub: "TopK 日频回测 · 次日开盘口径简化" },
   strategies: { title: "策略工坊", sub: "创建与管理多因子 TopK 策略" },
   factors: { title: "因子管理", sub: "统一因子库与选股因子配置" },
-  data: { title: "数据管理", sub: "通达信优先 · akshare 兜底 · 全 A 同步" },
+  data: { title: "数据管理", sub: "通达信优先 · akshare 兜底 · 全 A + 主要指数" },
 };
 
 function pct(v?: number) {
@@ -62,14 +89,25 @@ function cssVar(name: string, fallback: string) {
 }
 
 export default function App() {
-  const { message } = AntApp.useApp();
+  const { message, modal } = AntApp.useApp();
   const { mode, toggle } = useThemeMode();
   const [page, setPage] = useState<Page>("overview");
   const [stats, setStats] = useState<DataStats | null>(null);
-  const [instruments, setInstruments] = useState<{ symbol: string; name: string; market?: string }[]>([]);
+  const [instruments, setInstruments] = useState<{ symbol: string; name: string; market?: string; kind?: string }[]>([]);
   const [instrumentQ, setInstrumentQ] = useState("");
   const [instrumentTotal, setInstrumentTotal] = useState(0);
-  const [factors, setFactors] = useState<Factor[]>([]);
+  const [stockPage, setStockPage] = useState(1);
+  const [indices, setIndices] = useState<{ symbol: string; name: string; market?: string }[]>([]);
+  const [indexTotal, setIndexTotal] = useState(0);
+  const [benchmarkSymbol, setBenchmarkSymbol] = useState(DEFAULT_BENCHMARK);
+  const [indexCloses, setIndexCloses] = useState<Record<string, number>>({});
+  const [histPage, setHistPage] = useState(1);
+  const [quoteOpen, setQuoteOpen] = useState(false);
+  const [quoteTarget, setQuoteTarget] = useState<QuoteTarget | null>(null);
+  const [quoteBars, setQuoteBars] = useState<QuoteBar[]>([]);
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const [quoteRange, setQuoteRange] = useState<QuoteRangeKey>("2y");
+  const [quoteError, setQuoteError] = useState("");
   const [factorCatalog, setFactorCatalog] = useState<Factor[]>([]);
   const [strategies, setStrategies] = useState<Strategy[]>([]);
   const [loading, setLoading] = useState(false);
@@ -108,62 +146,222 @@ export default function App() {
 
   const maxScore = useMemo(() => Math.max(...picks.map((p) => Math.abs(p.score) || 0), 1), [picks]);
 
+  /** 回测可选起点：取实际数据下限与同步配置起点中更早者（补齐过程中也可从 2010 选） */
+  const btSelectableMin = useMemo(() => {
+    const syncStart = dayjs(stats?.sync_start_date || "2010-01-01");
+    if (!stats?.date_min) return syncStart;
+    const dataMin = dayjs(stats.date_min);
+    return dataMin.isBefore(syncStart) ? dataMin : syncStart;
+  }, [stats?.date_min, stats?.sync_start_date]);
+
+  const btSelectableMax = useMemo(() => {
+    return stats?.date_max ? dayjs(stats.date_max) : dayjs();
+  }, [stats?.date_max]);
+
   const chartColors = useMemo(
     () => ({
       grid: cssVar("--chart-grid", "#232c3d"),
       axis: cssVar("--chart-axis", "#8b95ab"),
       line: cssVar("--accent", "#38bdf8"),
-      dd: cssVar("--up", "#f23645"),
+      bench: cssVar("--accent3", "#f59e0b"),
       tipBg: cssVar("--tooltip-bg", "#131a26"),
       tipBorder: cssVar("--border", "#232c3d"),
       tipText: cssVar("--text", "#e8ecf4"),
+      up: cssVar("--up", "#f23645"),
+      down: cssVar("--down", "#0ecb81"),
     }),
     [mode],
   );
 
-  const equitySeries = useMemo(() => {
-    let peak = 0;
+  const returnSeries = useMemo(() => {
+    if (!equity.length) return [];
+    const baseEq = equity[0].equity;
+    let baseIdx: number | null = null;
+    for (const p of equity) {
+      const c = indexCloses[p.date];
+      if (c != null && c > 0) {
+        baseIdx = c;
+        break;
+      }
+    }
     return equity.map((p) => {
-      peak = Math.max(peak, p.equity);
-      const drawdown = peak > 0 ? p.equity / peak - 1 : 0;
-      return { ...p, drawdown };
+      const strategy = baseEq > 0 ? p.equity / baseEq - 1 : 0;
+      const c = indexCloses[p.date];
+      const benchmark =
+        baseIdx != null && c != null && baseIdx > 0 ? c / baseIdx - 1 : undefined;
+      return { date: p.date, strategy, benchmark };
     });
-  }, [equity]);
+  }, [equity, indexCloses]);
 
-  const renderEquityCharts = (emptyText: string) => {
-    if (!equitySeries.length) return <div className="empty">{emptyText}</div>;
+  const histTotalPages = Math.max(1, Math.ceil(backtestHistory.length / HIST_PAGE_SIZE));
+  const histPageItems = useMemo(() => {
+    const page = Math.min(histPage, histTotalPages);
+    const start = (page - 1) * HIST_PAGE_SIZE;
+    return backtestHistory.slice(start, start + HIST_PAGE_SIZE);
+  }, [backtestHistory, histPage, histTotalPages]);
+  const stockTotalPages = Math.max(1, Math.ceil(instrumentTotal / STOCK_PAGE_SIZE));
+  const stockPageSafe = Math.min(stockPage, stockTotalPages);
+
+  const benchmarkName = useMemo(() => {
+    const hit = indices.find((x) => x.symbol === benchmarkSymbol);
+    return hit?.name || benchmarkSymbol;
+  }, [indices, benchmarkSymbol]);
+
+  const openQuote = (target: QuoteTarget) => {
+    setQuoteTarget(target);
+    setQuoteRange("2y");
+    setQuoteError("");
+    setQuoteBars([]);
+    setQuoteOpen(true);
+  };
+
+  useEffect(() => {
+    if (!quoteOpen || !quoteTarget) return;
+    let cancelled = false;
+    setQuoteLoading(true);
+    setQuoteError("");
+    const end = dayjs().format("YYYY-MM-DD");
+    let start = "2010-01-01";
+    let limit = 2500;
+    if (quoteRange === "1y") {
+      start = dayjs().subtract(1, "year").format("YYYY-MM-DD");
+      limit = 320;
+    } else if (quoteRange === "2y") {
+      start = dayjs().subtract(2, "year").format("YYYY-MM-DD");
+      limit = 600;
+    } else if (quoteRange === "5y") {
+      start = dayjs().subtract(5, "year").format("YYYY-MM-DD");
+      limit = 1400;
+    }
+    api
+      .get<QuoteBar[]>(`/data/bars/${encodeURIComponent(quoteTarget.symbol)}`, {
+        params: { start, end, limit },
+      })
+      .then(({ data }) => {
+        if (cancelled) return;
+        setQuoteBars(data || []);
+      })
+      .catch((e: any) => {
+        if (cancelled) return;
+        setQuoteBars([]);
+        setQuoteError(e?.response?.data?.detail || "暂无行情数据");
+      })
+      .finally(() => {
+        if (!cancelled) setQuoteLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [quoteOpen, quoteTarget, quoteRange]);
+
+  const quoteSeries = useMemo(
+    () =>
+      quoteBars.map((b) => ({
+        date: String(b.trade_date).slice(0, 10),
+        close: b.close,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        volume: b.volume,
+      })),
+    [quoteBars],
+  );
+
+  const quoteStats = useMemo(() => {
+    if (!quoteBars.length) return null;
+    const first = quoteBars[0];
+    const last = quoteBars[quoteBars.length - 1];
+    const prev = quoteBars.length > 1 ? quoteBars[quoteBars.length - 2] : first;
+    const chg = prev.close > 0 ? last.close / prev.close - 1 : 0;
+    const rangeRet = first.close > 0 ? last.close / first.close - 1 : 0;
+    const hi = Math.max(...quoteBars.map((b) => b.high));
+    const lo = Math.min(...quoteBars.map((b) => b.low));
+    return {
+      lastClose: last.close,
+      chg,
+      rangeRet,
+      hi,
+      lo,
+      bars: quoteBars.length,
+      from: String(first.trade_date).slice(0, 10),
+      to: String(last.trade_date).slice(0, 10),
+      source: last.source || "—",
+    };
+  }, [quoteBars]);
+
+  useEffect(() => {
+    if (!equity.length || !benchmarkSymbol) {
+      setIndexCloses({});
+      return;
+    }
+    let cancelled = false;
+    const start = equity[0].date;
+    const end = equity[equity.length - 1].date;
+    api
+      .get<{ trade_date: string; close: number }[]>(`/data/bars/${encodeURIComponent(benchmarkSymbol)}`, {
+        params: { start, end, limit: 2000 },
+      })
+      .then(({ data }) => {
+        if (cancelled) return;
+        const map: Record<string, number> = {};
+        for (const r of data || []) map[String(r.trade_date).slice(0, 10)] = Number(r.close);
+        setIndexCloses(map);
+      })
+      .catch(() => {
+        if (!cancelled) setIndexCloses({});
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [equity, benchmarkSymbol]);
+
+  useEffect(() => {
+    setHistPage(1);
+  }, [backtestHistory.length]);
+
+  const renderReturnChart = (emptyText: string, opts?: { showBenchmark?: boolean }) => {
+    if (!returnSeries.length) return <div className="empty">{emptyText}</div>;
     const tipStyle = {
       background: chartColors.tipBg,
       border: `1px solid ${chartColors.tipBorder}`,
       borderRadius: 10,
       color: chartColors.tipText,
     };
+    const showBench = !!opts?.showBenchmark;
+    const first = returnSeries[0]?.date;
+    const last = returnSeries[returnSeries.length - 1]?.date;
+    const spanDays =
+      first && last ? Math.max(0, dayjs(last).diff(dayjs(first), "day")) : 0;
+    const formatAxisDate = (v: string | number) => {
+      const d = String(v).slice(0, 10);
+      if (d.length < 10) return d;
+      // 长区间用年-月；中等用年-月-日缩写；短区间用月-日
+      if (spanDays > 730) return d.slice(0, 7);
+      if (spanDays > 120) return `${d.slice(2, 4)}-${d.slice(5, 7)}-${d.slice(8, 10)}`;
+      return d.slice(5);
+    };
     return (
       <div className="equity-charts">
-        <div className="chart-caption">净值</div>
         <div className="chart-box">
           <ResponsiveContainer>
-            <LineChart data={equitySeries}>
+            <LineChart
+              data={returnSeries}
+              margin={{ top: showBench ? 8 : 8, right: 16, left: 4, bottom: 8 }}
+            >
               <CartesianGrid strokeDasharray="3 3" stroke={chartColors.grid} />
-              <XAxis dataKey="date" hide />
-              <YAxis domain={["auto", "auto"]} stroke={chartColors.axis} fontSize={11} width={56} />
-              <Tooltip
-                contentStyle={tipStyle}
-                formatter={(v) => [Number(v).toFixed(2), "净值"]}
-                labelFormatter={(l) => String(l)}
+              <XAxis
+                dataKey="date"
+                stroke={chartColors.axis}
+                fontSize={11}
+                height={36}
+                minTickGap={64}
+                interval="preserveStartEnd"
+                tickMargin={10}
+                padding={{ left: 8, right: 8 }}
+                tickFormatter={formatAxisDate}
               />
-              <Line type="monotone" dataKey="equity" stroke={chartColors.line} dot={false} strokeWidth={2} />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-        <div className="chart-caption">回撤</div>
-        <div className="chart-box chart-box-dd">
-          <ResponsiveContainer>
-            <LineChart data={equitySeries}>
-              <CartesianGrid strokeDasharray="3 3" stroke={chartColors.grid} />
-              <XAxis dataKey="date" hide />
               <YAxis
-                domain={["auto", 0]}
+                domain={["auto", "auto"]}
                 stroke={chartColors.axis}
                 fontSize={11}
                 width={56}
@@ -171,13 +369,65 @@ export default function App() {
               />
               <Tooltip
                 contentStyle={tipStyle}
-                formatter={(v) => [`${(Number(v) * 100).toFixed(2)}%`, "回撤"]}
-                labelFormatter={(l) => String(l)}
+                formatter={(v, name) => [
+                  `${(Number(v) * 100).toFixed(2)}%`,
+                  name === "benchmark" ? benchmarkName : "策略",
+                ]}
+                labelFormatter={(l) => String(l).slice(0, 10)}
               />
-              <Line type="monotone" dataKey="drawdown" stroke={chartColors.dd} dot={false} strokeWidth={2} />
+              {showBench ? (
+                <Legend
+                  verticalAlign="top"
+                  align="right"
+                  formatter={(value) => (value === "benchmark" ? benchmarkName : "策略")}
+                  wrapperStyle={{ fontSize: 12, color: chartColors.axis, paddingBottom: 4 }}
+                />
+              ) : null}
+              <Line
+                type="monotone"
+                dataKey="strategy"
+                name="strategy"
+                stroke={chartColors.line}
+                dot={false}
+                strokeWidth={2}
+              />
+              {showBench ? (
+                <Line
+                  type="monotone"
+                  dataKey="benchmark"
+                  name="benchmark"
+                  stroke={chartColors.bench}
+                  dot={false}
+                  strokeWidth={1.6}
+                  connectNulls={false}
+                />
+              ) : null}
             </LineChart>
           </ResponsiveContainer>
         </div>
+      </div>
+    );
+  };
+
+  const resolveFactorLabel = (name: string) => {
+    const f = factorCatalog.find((x) => x.name === name);
+    return f ? factorDisplayName(f) : name;
+  };
+
+  const renderFactorTags = (names: string[], opts?: { showCode?: boolean; compact?: boolean }) => {
+    if (!names.length) return <span className="muted2">—</span>;
+    const showCode = opts?.showCode !== false;
+    return (
+      <div className={`factor-tags${opts?.compact ? " compact" : ""}`}>
+        {names.map((name) => {
+          const cn = resolveFactorLabel(name);
+          return (
+            <span className="ftag" key={name} title={name}>
+              <span className="ftag-cn">{cn}</span>
+              {showCode && cn !== name ? <span className="ftag-code">{name}</span> : null}
+            </span>
+          );
+        })}
       </div>
     );
   };
@@ -196,7 +446,8 @@ export default function App() {
       .slice(0, 400)
       .map((f) => ({
         value: f.name,
-        label: `${factorDisplayName(f)}  ·  ${f.name}`,
+        label: factorDisplayName(f),
+        code: f.name,
       }));
     const have = new Set(filtered.map((o) => o.value));
     const extras = strategyForm.factors
@@ -205,7 +456,8 @@ export default function App() {
         const f = factorCatalog.find((x) => x.name === name);
         return {
           value: name,
-          label: f ? `${factorDisplayName(f)}  ·  ${f.name}` : name,
+          label: f ? factorDisplayName(f) : name,
+          code: name,
         };
       });
     return [...extras, ...filtered];
@@ -256,54 +508,104 @@ export default function App() {
   };
 
   const loadBacktestHistory = async () => {
-    const { data } = await api.get<BacktestListItem[]>("/backtest", { params: { limit: 30 } });
+    const { data } = await api.get<BacktestListItem[]>("/backtest", { params: { limit: 100 } });
     setBacktestHistory(data || []);
   };
 
-  const viewBacktest = async (id: number) => {
+  const viewBacktest = async (id: number, opts?: { silent?: boolean }) => {
     try {
       const { data } = await api.get<BacktestRun>(`/backtest/${id}`);
       applyBacktestResult(data);
-      message.success(`已加载回测 #${id}`);
+      if (!opts?.silent) message.success(`已加载回测 #${id}`);
     } catch (e: any) {
       message.error(e?.response?.data?.detail || String(e));
     }
   };
 
-  const deleteBacktest = async (id: number) => {
-    if (!window.confirm(`确认删除回测 #${id}？`)) return;
-    try {
-      await api.delete(`/backtest/${id}`);
-      message.success(`已删除 #${id}`);
-      if (lastBacktest?.id === id) {
-        setLastBacktest(null);
-        setEquity([]);
-        setMetrics({});
-        setTrades([]);
-      }
-      await loadBacktestHistory();
-    } catch (e: any) {
-      message.error(e?.response?.data?.detail || String(e));
-    }
+  const deleteBacktest = (id: number) => {
+    modal.confirm({
+      title: "删除回测记录",
+      content: (
+        <div className="confirm-body">
+          <p>
+            确认删除回测 <span className="mono">#{id}</span>？
+          </p>
+          <p className="muted2">删除后不可恢复，走势与交易明细将一并移除。</p>
+        </div>
+      ),
+      okText: "删除",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      centered: true,
+      className: "xq-confirm",
+      onOk: async () => {
+        try {
+          await api.delete(`/backtest/${id}`);
+          message.success(`已删除 #${id}`);
+          const nextList = backtestHistory.filter((h) => h.id !== id);
+          setBacktestHistory(nextList);
+          if (lastBacktest?.id === id) {
+            if (nextList.length) {
+              await viewBacktest(nextList[0].id, { silent: true });
+            } else {
+              setLastBacktest(null);
+              setEquity([]);
+              setMetrics({});
+              setTrades([]);
+            }
+          }
+        } catch (e: any) {
+          message.error(e?.response?.data?.detail || String(e));
+          throw e;
+        }
+      },
+    });
+  };
+
+  const loadStockInstruments = async (page = stockPage, q = instrumentQ) => {
+    const { data } = await api.get<{
+      total: number;
+      items: { symbol: string; name: string; market?: string; kind?: string }[];
+    }>("/data/instruments", {
+      params: {
+        limit: STOCK_PAGE_SIZE,
+        offset: (Math.max(1, page) - 1) * STOCK_PAGE_SIZE,
+        q: q.trim() || undefined,
+        kind: "stock",
+      },
+    });
+    setInstruments(data.items || []);
+    setInstrumentTotal(data.total || 0);
+  };
+
+  const searchStocks = async () => {
+    setStockPage(1);
+    await loadStockInstruments(1, instrumentQ);
+  };
+
+  const goStockPage = async (page: number) => {
+    const next = Math.max(1, page);
+    setStockPage(next);
+    await loadStockInstruments(next, instrumentQ);
   };
 
   const refresh = async () => {
-    const [ov, st, inst, catalog, hist] = await Promise.all([
+    const [ov, st, , idx, catalog, hist] = await Promise.all([
       api.get<OverviewData>("/overview"),
       api.get<Strategy[]>("/strategies"),
+      loadStockInstruments(stockPage, instrumentQ),
       api.get<{ total: number; items: { symbol: string; name: string; market?: string }[] }>("/data/instruments", {
-        params: { limit: 50, q: instrumentQ || undefined },
+        params: { limit: 50, kind: "index" },
       }),
       api.get<Factor[]>("/factors", { params: { limit: 2000 } }),
-      api.get<BacktestListItem[]>("/backtest", { params: { limit: 30 } }).catch(() => ({ data: [] as BacktestListItem[] })),
+      api.get<BacktestListItem[]>("/backtest", { params: { limit: 100 } }).catch(() => ({ data: [] as BacktestListItem[] })),
     ]);
     const overview = ov.data;
     setStats(overview.stats);
     setFactorCatalog(catalog.data || []);
-    setFactors(catalog.data || []);
     setStrategies(st.data);
-    setInstruments(inst.data.items || []);
-    setInstrumentTotal(inst.data.total || 0);
+    setIndices(idx.data.items || []);
+    setIndexTotal(idx.data.total || 0);
     setBacktestHistory(hist.data || []);
 
     // 回测区间默认：数据末日往前 2 年（夹在可用区间内）
@@ -339,6 +641,45 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 行情区间会随长历史补齐变化；页面停留时定期刷新，避免一直显示旧的 2022 起点
+  useEffect(() => {
+    let cancelled = false;
+    const pullStats = async () => {
+      try {
+        const { data } = await api.get<DataStats>("/data/stats");
+        if (!cancelled) setStats(data);
+      } catch {
+        /* ignore */
+      }
+    };
+    pullStats();
+    const ms = syncJob?.status === "running" ? 8000 : 45000;
+    const timer = window.setInterval(pullStats, ms);
+    const onFocus = () => pullStats();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [syncJob?.status]);
+
+  // 刷新后若仍有同步任务在跑，接上进度
+  useEffect(() => {
+    api
+      .get<SyncJob[]>("/data/jobs", { params: { limit: 1 } })
+      .then(({ data }) => {
+        const j = data?.[0];
+        if (j?.status === "running" && j.id) {
+          setSyncJob(j);
+          setLoading(true);
+          pollSyncJob(j.id);
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const pollSyncJob = async (jobId: number) => {
     const tick = async () => {
       const { data } = await api.get<SyncJob>(`/data/jobs/${jobId}`);
@@ -362,6 +703,19 @@ export default function App() {
     try {
       const { data } = await api.post("/data/sync", {});
       message.info(data.message || `已启动同步 #${data.job_id}`);
+      if (data.job_id) await pollSyncJob(data.job_id);
+      else setLoading(false);
+    } catch (e: any) {
+      setLoading(false);
+      message.error(e?.response?.data?.detail || String(e));
+    }
+  };
+
+  const syncIndices = async () => {
+    setLoading(true);
+    try {
+      const { data } = await api.post("/data/sync-indices", {});
+      message.info(data.message || `已启动指数同步 #${data.job_id}`);
       if (data.job_id) await pollSyncJob(data.job_id);
       else setLoading(false);
     } catch (e: any) {
@@ -443,19 +797,38 @@ export default function App() {
       message.warning("内置因子不可删除");
       return;
     }
-    if (!window.confirm(`确认删除自定义因子「${f.name}」？`)) return;
-    try {
-      await api.delete(`/factors/${f.id}`);
-      message.success(`已删除 ${f.name}`);
-      if (editingFactorId === f.id) resetFactorForm();
-      setStrategyForm((prev) => ({
-        ...prev,
-        factors: prev.factors.filter((n) => n !== f.name),
-      }));
-      await refresh();
-    } catch (err: any) {
-      message.error(String(err?.response?.data?.detail || err));
-    }
+    modal.confirm({
+      title: "删除自定义因子",
+      content: (
+        <div className="confirm-body">
+          <p>
+            确认删除因子 <span className="mono">{f.name}</span>？
+          </p>
+          <p className="muted2">删除后不可恢复；已引用该因子的策略需手动调整。</p>
+        </div>
+      ),
+      okText: "删除",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      centered: true,
+      className: "xq-confirm",
+      onOk: async () => {
+        try {
+          await api.delete(`/factors/${f.id}`);
+          message.success(`已删除 ${f.name}`);
+          setFactorCatalog((prev) => prev.filter((x) => x.id !== f.id));
+          setStrategyForm((prev) => ({
+            ...prev,
+            factors: prev.factors.filter((n) => n !== f.name),
+          }));
+          if (editingFactorId === f.id) resetFactorForm();
+          await refresh();
+        } catch (err: any) {
+          message.error(String(err?.response?.data?.detail || err));
+          throw err;
+        }
+      },
+    });
   };
 
   const resetStrategyForm = () => {
@@ -507,17 +880,35 @@ export default function App() {
     }
   };
 
-  const removeStrategy = async (id: number) => {
-    if (!window.confirm(`确认删除策略 #${id}？`)) return;
-    try {
-      await api.delete(`/strategies/${id}`);
-      message.success("已删除");
-      if (editingStrategyId === id) resetStrategyForm();
-      if (selectedStrategy === id) setSelectedStrategy(undefined);
-      await refresh();
-    } catch (err: any) {
-      message.error(err?.response?.data?.detail || String(err));
-    }
+  const removeStrategy = (id: number) => {
+    modal.confirm({
+      title: "删除策略",
+      content: (
+        <div className="confirm-body">
+          <p>
+            确认删除策略 <span className="mono">#{id}</span>？
+          </p>
+          <p className="muted2">删除后不可恢复；历史回测记录仍会保留。</p>
+        </div>
+      ),
+      okText: "删除",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      centered: true,
+      className: "xq-confirm",
+      onOk: async () => {
+        try {
+          await api.delete(`/strategies/${id}`);
+          message.success("已删除");
+          if (editingStrategyId === id) resetStrategyForm();
+          if (selectedStrategy === id) setSelectedStrategy(undefined);
+          await refresh();
+        } catch (err: any) {
+          message.error(err?.response?.data?.detail || String(err));
+          throw err;
+        }
+      },
+    });
   };
 
   const pollComputeJob = async (jobId: number, kind: "backtest" | "screen") => {
@@ -666,7 +1057,13 @@ export default function App() {
           <br />
           离线研究 · 无实盘网关
           <br />
-          {fmtInt(stats?.instruments)} 只标的
+          {fmtInt(stats?.stocks ?? stats?.instruments)} 只股票
+          {(stats?.indices ?? 0) > 0 ? (
+            <>
+              <br />
+              {fmtInt(stats?.indices)} 个指数
+            </>
+          ) : null}
         </div>
       </aside>
 
@@ -702,8 +1099,11 @@ export default function App() {
               <div className="kpis">
                 <div className="card kpi">
                   <div className="k">标的数量</div>
-                  <div className="v">{fmtInt(stats?.instruments)}</div>
-                  <div className="d">已入库 {fmtInt(stats?.instruments)} 只有名称</div>
+                  <div className="v">{fmtInt(stats?.stocks ?? stats?.instruments)}</div>
+                  <div className="d">
+                    股票 {fmtInt(stats?.stocks ?? stats?.instruments)}
+                    {(stats?.indices ?? 0) > 0 ? ` · 指数 ${fmtInt(stats?.indices)}` : ""}
+                  </div>
                 </div>
                 <div className="card kpi">
                   <div className="k">行情条数</div>
@@ -737,9 +1137,27 @@ export default function App() {
                 <div className="card">
                   <h3>
                     <span className="ac" />
-                    策略净值曲线（最近回测，含回撤）
+                    策略涨跌幅（最近回测）
                   </h3>
-                  {renderEquityCharts("暂无回测曲线，请到「回测分析」运行策略")}
+                  <div className="bench-bar">
+                    <span className="label">对比指数</span>
+                    <select
+                      className="select"
+                      value={benchmarkSymbol}
+                      onChange={(e) => setBenchmarkSymbol(e.target.value)}
+                      disabled={!indices.length}
+                    >
+                      {(indices.length
+                        ? indices
+                        : [{ symbol: DEFAULT_BENCHMARK, name: "沪深300指数" }]
+                      ).map((x) => (
+                        <option key={x.symbol} value={x.symbol}>
+                          {x.name}（{x.symbol}）
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {renderReturnChart("暂无回测曲线，请到「回测分析」运行策略", { showBenchmark: true })}
                 </div>
 
                 <div className="card">
@@ -775,64 +1193,293 @@ export default function App() {
           )}
 
           {page === "data" && (
-            <div className="card">
-              <h3>
-                <span className="ac" />
-                全市场同步
-              </h3>
-              <p className="muted2" style={{ marginTop: 0 }}>
-                默认同步全部 A 股。任务后台并发执行，可在此查看进度与标的名称。
-              </p>
-              <div className="toolbar">
-                <button className="btn" disabled={loading} onClick={syncData}>
-                  {loading ? "同步中…" : "开始全市场同步"}
-                </button>
-                <button className="btn ghost" onClick={() => refresh()}>
-                  刷新列表
-                </button>
-                {syncJob && (
+            <>
+              <div className="card">
+                <h3>
+                  <span className="ac" />
+                  全市场同步
+                </h3>
+                <p className="muted2" style={{ marginTop: 0 }}>
+                  默认同步全部 A 股，并附带主要宽基指数（上证/深成/沪深300 等），便于与基准对比。
+                </p>
+                <div className="toolbar">
+                  <button className="btn" disabled={loading} onClick={syncData}>
+                    {loading ? "同步中…" : "开始全市场同步"}
+                  </button>
+                  <button className="btn ghost" disabled={loading} onClick={syncIndices}>
+                    仅同步主要指数
+                  </button>
+                  <button className="btn ghost" onClick={() => refresh()}>
+                    刷新列表
+                  </button>
+                  {syncJob && (
+                    <span className="muted2">
+                      任务 #{syncJob.id} · {syncJob.status} · {syncJob.detail?.done || 0}/
+                      {syncJob.detail?.total || "?"} · 成功 {syncJob.detail?.ok || 0}
+                    </span>
+                  )}
+                </div>
+                <div className="toolbar">
+                  <input
+                    className="input"
+                    placeholder="搜索代码/名称/板块（如 科创板、创业板）"
+                    value={instrumentQ}
+                    onChange={(e) => setInstrumentQ(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && void searchStocks()}
+                  />
+                  <button className="btn ghost" onClick={() => void searchStocks()}>
+                    搜索
+                  </button>
                   <span className="muted2">
-                    任务 #{syncJob.id} · {syncJob.status} · {syncJob.detail?.done || 0}/{syncJob.detail?.total || "?"} ·
-                    成功 {syncJob.detail?.ok || 0}
+                    本页 {instruments.length} / 命中 {fmtInt(instrumentTotal)}
+                    {" · "}
+                    全库股票 {fmtInt(stats?.stocks ?? instrumentTotal)} · 指数{" "}
+                    {fmtInt(stats?.indices ?? indexTotal)}
+                    {" · "}
+                    点击行查看历史行情
                   </span>
-                )}
-              </div>
-              <div className="toolbar">
-                <input
-                  className="input"
-                  placeholder="搜索代码/名称"
-                  value={instrumentQ}
-                  onChange={(e) => setInstrumentQ(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && refresh()}
-                />
-                <button className="btn ghost" onClick={() => refresh()}>
-                  搜索
-                </button>
-                <span className="muted2">共 {fmtInt(instrumentTotal)} 只</span>
-              </div>
-              <div className="table-wrap">
-                <table className="data">
-                  <thead>
-                    <tr>
-                      <th>代码</th>
-                      <th>名称</th>
-                      <th>市场</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {instruments.map((r) => (
-                      <tr key={r.symbol}>
-                        <td>{r.symbol}</td>
-                        <td>{r.name}</td>
-                        <td>
-                          <span className="tag">{r.market || "—"}</span>
-                        </td>
+                </div>
+                <div className="table-wrap">
+                  <table className="data">
+                    <thead>
+                      <tr>
+                        <th>代码</th>
+                        <th>名称</th>
+                        <th>市场</th>
+                        <th style={{ width: 52 }} />
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {instruments.map((r) => (
+                        <tr
+                          key={r.symbol}
+                          className="clickable"
+                          onClick={() => openQuote(r)}
+                          title="查看历史行情"
+                        >
+                          <td className="mono stock-code">{r.symbol}</td>
+                          <td>{r.name}</td>
+                          <td>
+                            <span className="tag">{r.market || "—"}</span>
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className="icon-action"
+                              title="查看行情"
+                              aria-label="查看行情"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openQuote(r);
+                              }}
+                            >
+                              <EyeOutlined />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {!instruments.length ? (
+                        <tr>
+                          <td colSpan={4} className="muted2">
+                            无匹配标的
+                          </td>
+                        </tr>
+                      ) : null}
+                    </tbody>
+                  </table>
+                </div>
+                {instrumentTotal > STOCK_PAGE_SIZE ? (
+                  <div className="bt-hist-pager" style={{ marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      disabled={stockPageSafe <= 1}
+                      onClick={() => void goStockPage(stockPageSafe - 1)}
+                    >
+                      上一页
+                    </button>
+                    <span className="muted2">
+                      {stockPageSafe} / {stockTotalPages}
+                      {" · "}共 {fmtInt(instrumentTotal)} 只
+                    </span>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      disabled={stockPageSafe >= stockTotalPages}
+                      onClick={() => void goStockPage(stockPageSafe + 1)}
+                    >
+                      下一页
+                    </button>
+                  </div>
+                ) : null}
               </div>
-            </div>
+
+              <div className="card" style={{ marginTop: 14 }}>
+                <h3>
+                  <span className="ac" />
+                  主要指数
+                  <span className="muted2" style={{ fontSize: 12, fontWeight: 400, marginLeft: 8 }}>
+                    已入库 {fmtInt(indexTotal)} / 11
+                  </span>
+                </h3>
+                <p className="muted2" style={{ marginTop: 0 }}>
+                  代码使用「代码.市场」格式，避免与个股（如 000001 平安银行）冲突。点击可查看历史行情。
+                </p>
+                <div className="table-wrap">
+                  <table className="data">
+                    <thead>
+                      <tr>
+                        <th>代码</th>
+                        <th>名称</th>
+                        <th>市场</th>
+                        <th style={{ width: 52 }} />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {indices.length ? (
+                        indices.map((r) => (
+                          <tr
+                            key={r.symbol}
+                            className="clickable"
+                            onClick={() => openQuote(r)}
+                            title="查看历史行情"
+                          >
+                            <td className="mono stock-code">{r.symbol}</td>
+                            <td>{r.name}</td>
+                            <td>
+                              <span className="tag">{r.market || "—"}</span>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="icon-action"
+                                title="查看行情"
+                                aria-label="查看行情"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openQuote(r);
+                                }}
+                              >
+                                <EyeOutlined />
+                              </button>
+                            </td>
+                          </tr>
+                        ))
+                      ) : (
+                        <tr>
+                          <td colSpan={4} className="muted2">
+                            尚未入库，请点击「仅同步主要指数」或全市场同步
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <Drawer
+                open={quoteOpen}
+                onClose={() => setQuoteOpen(false)}
+                width={Math.min(720, typeof window !== "undefined" ? window.innerWidth - 24 : 720)}
+                destroyOnHidden
+                className="quote-drawer"
+                closable={false}
+                title={
+                  quoteTarget ? (
+                    <div className="quote-head">
+                      <div>
+                        <div className="quote-code">{quoteTarget.symbol}</div>
+                        <div className="quote-name">
+                          {quoteTarget.name}
+                          {quoteTarget.market ? <span className="tag" style={{ marginLeft: 8 }}>{quoteTarget.market}</span> : null}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-action"
+                        title="关闭"
+                        aria-label="关闭"
+                        onClick={() => setQuoteOpen(false)}
+                      >
+                        <CloseOutlined />
+                      </button>
+                    </div>
+                  ) : (
+                    "历史行情"
+                  )
+                }
+              >
+                <div className="quote-body">
+                  <div className="quote-ranges">
+                    {QUOTE_RANGES.map((r) => (
+                      <button
+                        key={r.key}
+                        type="button"
+                        className={`btn ghost sm ${quoteRange === r.key ? "active" : ""}`}
+                        onClick={() => setQuoteRange(r.key)}
+                      >
+                        {r.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {quoteLoading ? (
+                    <div className="quote-loading">
+                      <Spin />
+                      <span className="muted2">加载行情…</span>
+                    </div>
+                  ) : quoteError ? (
+                    <div className="empty">{quoteError}</div>
+                  ) : quoteStats ? (
+                    <>
+                      <div className="quote-kpis">
+                        <div className="quote-kpi main">
+                          <div className="k">最新收盘</div>
+                          <div className={`v ${quoteStats.chg >= 0 ? "up" : "dn"}`}>
+                            {quoteStats.lastClose.toFixed(2)}
+                          </div>
+                          <div className={`d ${quoteStats.chg >= 0 ? "up" : "dn"}`}>
+                            日涨跌 {pct(quoteStats.chg)}
+                          </div>
+                        </div>
+                        <div className="quote-kpi">
+                          <div className="k">区间涨跌</div>
+                          <div className={`v sm ${quoteStats.rangeRet >= 0 ? "up" : "dn"}`}>
+                            {pct(quoteStats.rangeRet)}
+                          </div>
+                        </div>
+                        <div className="quote-kpi">
+                          <div className="k">区间高低</div>
+                          <div className="v sm">
+                            {quoteStats.hi.toFixed(2)} / {quoteStats.lo.toFixed(2)}
+                          </div>
+                        </div>
+                        <div className="quote-kpi">
+                          <div className="k">样本</div>
+                          <div className="v sm">{fmtInt(quoteStats.bars)} 日</div>
+                          <div className="d quote-sample-range">
+                            <span>{quoteStats.from}</span>
+                            <span>{quoteStats.to}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="quote-chart-card">
+                        <div className="chart-caption">
+                          日K线
+                          <span className="muted2" style={{ marginLeft: 8, fontWeight: 400 }}>
+                            来源 {quoteStats.source}
+                          </span>
+                        </div>
+                        <QuoteKlineChart data={quoteSeries} colors={chartColors} />
+                      </div>
+                    </>
+                  ) : (
+                    <div className="empty">暂无行情</div>
+                  )}
+                </div>
+              </Drawer>
+            </>
           )}
 
           {page === "factors" && (
@@ -942,16 +1589,24 @@ export default function App() {
                             <span className={`dir ${dir}`}>{directionLabel(dir)}</span>
                           </div>
                           {f.source === "custom" && (
-                            <div className="col fac-actions">
-                              <button type="button" className="btn ghost sm" onClick={() => startEditFactor(f)}>
-                                编辑
+                            <div className="hist-actions fac-icon-actions">
+                              <button
+                                type="button"
+                                className="icon-action"
+                                title="编辑"
+                                aria-label="编辑"
+                                onClick={() => startEditFactor(f)}
+                              >
+                                <EditOutlined />
                               </button>
                               <button
                                 type="button"
-                                className="btn ghost sm danger"
+                                className="icon-action danger"
+                                title="删除"
+                                aria-label="删除"
                                 onClick={() => deleteFactor(f)}
                               >
-                                删除
+                                <DeleteOutlined />
                               </button>
                             </div>
                           )}
@@ -1034,17 +1689,29 @@ export default function App() {
                       {strategies.map((s) => (
                         <tr key={s.id} style={editingStrategyId === s.id ? { background: "color-mix(in srgb, var(--accent) 8%, transparent)" } : undefined}>
                           <td>{s.id}</td>
-                          <td>{s.name}</td>
-                          <td className="muted">{(s.config?.factors || []).join(", ")}</td>
+                          <td style={{ fontWeight: 600 }}>{s.name}</td>
+                          <td>{renderFactorTags(s.config?.factors || [], { showCode: false })}</td>
                           <td>{s.config?.topk}</td>
                           <td>{s.config?.rebalance_days} 日</td>
                           <td>
-                            <div className="toolbar" style={{ marginBottom: 0, gap: 6 }}>
-                              <button className="btn ghost sm" type="button" onClick={() => startEditStrategy(s)}>
-                                编辑
+                            <div className="hist-actions">
+                              <button
+                                type="button"
+                                className="icon-action"
+                                title="编辑"
+                                aria-label="编辑"
+                                onClick={() => startEditStrategy(s)}
+                              >
+                                <EditOutlined />
                               </button>
-                              <button className="btn ghost sm" type="button" onClick={() => removeStrategy(s.id)}>
-                                删除
+                              <button
+                                type="button"
+                                className="icon-action danger"
+                                title="删除"
+                                aria-label="删除"
+                                onClick={() => removeStrategy(s.id)}
+                              >
+                                <DeleteOutlined />
                               </button>
                             </div>
                           </td>
@@ -1077,38 +1744,74 @@ export default function App() {
                   </label>
                   <label className="field">
                     因子（从因子库多选）
-                    <div className="toolbar" style={{ marginBottom: 8 }}>
-                      <select
-                        className="select"
-                        value={factorPickerSource}
-                        onChange={(e) => setFactorPickerSource(e.target.value)}
-                      >
-                        <option value="">全部来源</option>
-                        <option value="qlib_alpha158">Alpha158</option>
-                        <option value="qlib_alpha360">Alpha360</option>
-                        <option value="custom">自定义</option>
-                      </select>
-                      <input
-                        className="input"
-                        placeholder="筛选因子名…"
-                        value={factorPickerQ}
-                        onChange={(e) => setFactorPickerQ(e.target.value)}
+                    <div className="factor-picker">
+                      <div className="factor-picker-head">
+                        <select
+                          className="select"
+                          value={factorPickerSource}
+                          onChange={(e) => setFactorPickerSource(e.target.value)}
+                        >
+                          <option value="">全部来源</option>
+                          <option value="qlib_alpha158">Alpha158</option>
+                          <option value="qlib_alpha360">Alpha360</option>
+                          <option value="custom">自定义</option>
+                        </select>
+                        <input
+                          className="input"
+                          placeholder="筛选中文名 / 代码…"
+                          value={factorPickerQ}
+                          onChange={(e) => setFactorPickerQ(e.target.value)}
+                        />
+                        <span className="factor-picker-count">已选 {strategyForm.factors.length} 个</span>
+                      </div>
+                      <Select
+                        className="factor-select"
+                        classNames={{ popup: { root: "factor-select-dropdown" } }}
+                        mode="multiple"
+                        allowClear
+                        showSearch
+                        optionFilterProp="label"
+                        placeholder={factorCatalog.length ? "搜索中文名或代码，点击添加因子" : "因子库加载中…"}
+                        value={strategyForm.factors}
+                        onChange={(vals) => setStrategyForm((f) => ({ ...f, factors: vals }))}
+                        options={factorSelectOptions}
+                        listHeight={320}
+                        maxTagCount={24}
+                        tagRender={(props) => {
+                          const { value, closable, onClose } = props;
+                          const name = String(value);
+                          const cn = resolveFactorLabel(name);
+                          return (
+                            <span
+                              className="ftag ftag-sel"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                              }}
+                            >
+                              <span className="ftag-cn">{cn}</span>
+                              {cn !== name ? <span className="ftag-code">{name}</span> : null}
+                              {closable ? (
+                                <button
+                                  type="button"
+                                  className="ftag-x"
+                                  aria-label={`移除 ${name}`}
+                                  onClick={onClose}
+                                >
+                                  ×
+                                </button>
+                              ) : null}
+                            </span>
+                          );
+                        }}
+                        optionRender={(option) => (
+                          <div className="factor-opt">
+                            <span className="factor-opt-cn">{option.label}</span>
+                            <span className="factor-opt-code">{String(option.value)}</span>
+                          </div>
+                        )}
                       />
-                      <span className="muted2">已选 {strategyForm.factors.length} 个</span>
                     </div>
-                    <Select
-                      mode="multiple"
-                      allowClear
-                      showSearch
-                      optionFilterProp="label"
-                      placeholder={factorCatalog.length ? "搜索并选择因子" : "因子库加载中…"}
-                      value={strategyForm.factors}
-                      onChange={(vals) => setStrategyForm((f) => ({ ...f, factors: vals }))}
-                      options={factorSelectOptions}
-                      style={{ width: "100%" }}
-                      maxTagCount="responsive"
-                      listHeight={280}
-                    />
                   </label>
                   <div style={{ display: "flex", gap: 12 }}>
                     <label className="field" style={{ flex: 1 }}>
@@ -1189,8 +1892,8 @@ export default function App() {
                     placeholder={["开始日期", "结束日期"]}
                     disabledDate={(d) => {
                       if (!d) return false;
-                      if (stats?.date_min && d.isBefore(dayjs(stats.date_min), "day")) return true;
-                      if (stats?.date_max && d.isAfter(dayjs(stats.date_max), "day")) return true;
+                      if (d.isBefore(btSelectableMin, "day")) return true;
+                      if (d.isAfter(btSelectableMax, "day")) return true;
                       return false;
                     }}
                   />
@@ -1198,11 +1901,11 @@ export default function App() {
                     {loading && taskKind === "backtest" ? "回测中…" : "运行回测"}
                   </button>
                 </div>
-                {stats?.date_min && stats?.date_max && (
-                  <div className="muted2" style={{ fontSize: 12, marginTop: 0, marginBottom: 8 }}>
-                    行情可用区间：{String(stats.date_min).slice(0, 10)} ~ {String(stats.date_max).slice(0, 10)}
-                  </div>
-                )}
+                <div className="muted2" style={{ fontSize: 12, marginTop: 0, marginBottom: 8 }}>
+                  可选回测起点：{btSelectableMin.format("YYYY-MM-DD")}
+                  {stats?.date_max ? `  · 数据覆盖 ${String(stats.date_min || "—").slice(0, 10)} ~ ${String(stats.date_max).slice(0, 10)}` : ""}
+                  {syncJob?.status === "running" ? "  · 长历史补齐中，早期标的会逐步完整" : ""}
+                </div>
                 <ProgressBox title="回测执行进度" />
                 <div className="kpis kpis-6" style={{ marginTop: 8 }}>
                   <div className="card kpi">
@@ -1230,92 +1933,169 @@ export default function App() {
                     <div className="v">{fmtInt(metrics.trade_count ?? trades.length)}</div>
                   </div>
                 </div>
-                <div className="chart-stack" style={{ marginTop: 8 }}>
-                  {renderEquityCharts("运行回测后展示净值与回撤")}
+              </div>
+
+              <div className="bt-main">
+                <div className="card">
+                  <h3>
+                    <span className="ac" />
+                    涨跌幅走势
+                  </h3>
+                  <div className="bench-bar">
+                    <span className="label">对比指数</span>
+                    <select
+                      className="select"
+                      value={benchmarkSymbol}
+                      onChange={(e) => setBenchmarkSymbol(e.target.value)}
+                      disabled={!indices.length}
+                    >
+                      {(indices.length
+                        ? indices
+                        : [{ symbol: DEFAULT_BENCHMARK, name: "沪深300指数" }]
+                      ).map((x) => (
+                        <option key={x.symbol} value={x.symbol}>
+                          {x.name}（{x.symbol}）
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {renderReturnChart("运行回测后展示涨跌幅走势", { showBenchmark: true })}
+                </div>
+
+                <div className="card bt-hist-panel">
+                  <h3>
+                    <span className="ac" />
+                    回测列表
+                    <span className="muted2" style={{ fontSize: 12, fontWeight: 400, marginLeft: 8 }}>
+                      {fmtInt(backtestHistory.length)} 条
+                    </span>
+                  </h3>
+                  <div className="bt-hist-list">
+                    {histPageItems.length ? (
+                      histPageItems.map((h) => {
+                        const active = lastBacktest?.id === h.id;
+                        return (
+                          <div
+                            className={`rowcard hist ${active ? "active" : ""}`}
+                            key={h.id}
+                            onClick={() => viewBacktest(h.id, { silent: true })}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                viewBacktest(h.id, { silent: true });
+                              }
+                            }}
+                          >
+                            <div className="col" style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontWeight: 600, fontSize: 13 }}>
+                                #{h.id} {h.strategy_name || "策略"}
+                              </div>
+                              <div className="muted2" style={{ fontSize: 11, marginTop: 3 }}>
+                                {h.created_at ? String(h.created_at).replace("T", " ").slice(0, 16) : "—"}
+                                {" · "}
+                                年化 {pct(h.metrics?.annual_return)}
+                              </div>
+                              {h.params?.start && h.params?.end ? (
+                                <div className="muted2" style={{ fontSize: 11, marginTop: 2 }}>
+                                  {String(h.params.start).slice(0, 10)} ~ {String(h.params.end).slice(0, 10)}
+                                </div>
+                              ) : null}
+                            </div>
+                            <div className="hist-actions" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                className="icon-action"
+                                title="查看"
+                                aria-label="查看"
+                                onClick={() => viewBacktest(h.id)}
+                              >
+                                <EyeOutlined />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-action danger"
+                                title="删除"
+                                aria-label="删除"
+                                onClick={() => deleteBacktest(h.id)}
+                              >
+                                <DeleteOutlined />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <div className="empty">暂无历史回测</div>
+                    )}
+                  </div>
+                  {backtestHistory.length > HIST_PAGE_SIZE ? (
+                    <div className="bt-hist-pager">
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        disabled={histPage <= 1}
+                        onClick={() => setHistPage((p) => Math.max(1, p - 1))}
+                      >
+                        上一页
+                      </button>
+                      <span>
+                        {Math.min(histPage, histTotalPages)} / {histTotalPages}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        disabled={histPage >= histTotalPages}
+                        onClick={() => setHistPage((p) => Math.min(histTotalPages, p + 1))}
+                      >
+                        下一页
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               </div>
 
-              <div className="grid-2" style={{ marginBottom: 14 }}>
-                <div className="card">
-                  <h3>
-                    <span className="ac" />
-                    回测历史
-                  </h3>
-                  {backtestHistory.length ? (
-                    backtestHistory.map((h) => {
-                      const active = lastBacktest?.id === h.id;
-                      return (
-                        <div className={`rowcard hist ${active ? "active" : ""}`} key={h.id}>
-                          <div className="col" style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ fontWeight: 600 }}>
-                              #{h.id} {h.strategy_name || "策略"}
-                            </div>
-                            <div className="muted2" style={{ fontSize: 12, marginTop: 3 }}>
-                              {h.created_at ? String(h.created_at).replace("T", " ").slice(0, 19) : "—"}
-                              {" · "}
-                              年化 {pct(h.metrics?.annual_return)}
-                              {h.params?.start && h.params?.end
-                                ? ` · ${String(h.params.start).slice(0, 10)}~${String(h.params.end).slice(0, 10)}`
-                                : ""}
-                            </div>
-                          </div>
-                          <div className="col fac-actions">
-                            <button type="button" className="btn ghost sm" onClick={() => viewBacktest(h.id)}>
-                              查看
-                            </button>
-                            <button type="button" className="btn ghost sm danger" onClick={() => deleteBacktest(h.id)}>
-                              删除
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <div className="empty">暂无历史回测</div>
-                  )}
-                </div>
-
-                <div className="card">
-                  <h3>
-                    <span className="ac" />
-                    交易明细（前 100 笔）
-                    <span className="muted2" style={{ fontSize: 12, fontWeight: 400, marginLeft: 8 }}>
-                      共 {fmtInt(metrics.trade_count ?? trades.length)} 笔
-                    </span>
-                  </h3>
-                  {trades.length ? (
-                    <div className="table-wrap">
-                      <table className="data">
-                        <thead>
-                          <tr>
-                            <th>代码</th>
-                            <th>名称</th>
-                            <th>买入日</th>
-                            <th>卖出日</th>
-                            <th>收益</th>
+              <div className="card">
+                <h3>
+                  <span className="ac" />
+                  交易明细（前 100 笔）
+                  <span className="muted2" style={{ fontSize: 12, fontWeight: 400, marginLeft: 8 }}>
+                    共 {fmtInt(metrics.trade_count ?? trades.length)} 笔
+                  </span>
+                </h3>
+                {trades.length ? (
+                  <div className="table-wrap">
+                    <table className="data">
+                      <thead>
+                        <tr>
+                          <th>代码</th>
+                          <th>名称</th>
+                          <th>买入日</th>
+                          <th>卖出日</th>
+                          <th>收益</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {trades.slice(0, 100).map((t, i) => (
+                          <tr key={`${t.symbol}-${t.buy_date}-${i}`}>
+                            <td className="mono">{t.symbol}</td>
+                            <td>{t.name || "—"}</td>
+                            <td className="muted">{t.buy_date}</td>
+                            <td className="muted">{t.sell_date}</td>
+                            <td className={t.return >= 0 ? "ret-up" : "ret-dn"}>{pct(t.return)}</td>
                           </tr>
-                        </thead>
-                        <tbody>
-                          {trades.slice(0, 100).map((t, i) => (
-                            <tr key={`${t.symbol}-${t.buy_date}-${i}`}>
-                              <td className="mono">{t.symbol}</td>
-                              <td>{t.name || "—"}</td>
-                              <td className="muted">{t.buy_date}</td>
-                              <td className="muted">{t.sell_date}</td>
-                              <td className={t.return >= 0 ? "ret-up" : "ret-dn"}>{pct(t.return)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  ) : (
-                    <div className="empty">
-                      {lastBacktest
-                        ? "该次回测无交易明细（旧结果需重新运行）"
-                        : "运行回测后展示交易明细"}
-                    </div>
-                  )}
-                </div>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="empty">
+                    {lastBacktest
+                      ? "该次回测无交易明细（旧结果需重新运行）"
+                      : "运行回测后展示交易明细"}
+                  </div>
+                )}
               </div>
             </>
           )}

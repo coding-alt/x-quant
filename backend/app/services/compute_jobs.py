@@ -13,13 +13,13 @@ from sqlalchemy.orm import Session
 from ..db import SessionLocal
 from ..models import ComputeJob, StrategyDef
 from . import backtest_engine
+from . import runtime_guard
 
 logger = logging.getLogger(__name__)
 
 ProgressCb = Callable[[int, str, str], None]
 
 _lock = threading.Lock()
-_active: dict[str, int] = {}
 _last_progress_write: dict[int, tuple[float, int, str]] = {}
 
 
@@ -118,12 +118,6 @@ def start_backtest(
         raise ValueError("策略不存在")
 
     with _lock:
-        if "backtest" in _active:
-            jid = _active["backtest"]
-            job = db.get(ComputeJob, jid)
-            if job and job.status == "running":
-                return {"job_id": job.id, "status": "running", "message": "已有回测任务进行中"}
-
         job = ComputeJob(
             kind="backtest",
             status="running",
@@ -137,7 +131,22 @@ def start_backtest(
         db.add(job)
         db.commit()
         db.refresh(job)
-        _active["backtest"] = job.id
+        blocked = runtime_guard.try_acquire("backtest", job.id)
+        if blocked:
+            job.status = "failed"
+            job.error = blocked
+            job.finished_at = datetime.utcnow()
+            db.add(job)
+            db.commit()
+            # 若仅是「已有回测」，返回运行中任务信息更友好
+            snap = runtime_guard.active_snapshot()
+            if "backtest" in snap:
+                return {
+                    "job_id": snap["backtest"],
+                    "status": "running",
+                    "message": blocked,
+                }
+            raise ValueError(blocked)
 
     params = {"start": start, "end": end, "cost_bps": cost_bps, "strategy_id": strategy_id}
     thread = threading.Thread(
@@ -161,12 +170,6 @@ def start_screen(
         raise ValueError("策略不存在")
 
     with _lock:
-        if "screen" in _active:
-            jid = _active["screen"]
-            job = db.get(ComputeJob, jid)
-            if job and job.status == "running":
-                return {"job_id": job.id, "status": "running", "message": "已有选股任务进行中"}
-
         job = ComputeJob(
             kind="screen",
             status="running",
@@ -180,7 +183,21 @@ def start_screen(
         db.add(job)
         db.commit()
         db.refresh(job)
-        _active["screen"] = job.id
+        blocked = runtime_guard.try_acquire("screen", job.id)
+        if blocked:
+            job.status = "failed"
+            job.error = blocked
+            job.finished_at = datetime.utcnow()
+            db.add(job)
+            db.commit()
+            snap = runtime_guard.active_snapshot()
+            if "screen" in snap:
+                return {
+                    "job_id": snap["screen"],
+                    "status": "running",
+                    "message": blocked,
+                }
+            raise ValueError(blocked)
 
     params = {"as_of": as_of, "limit": limit, "strategy_id": strategy_id}
     thread = threading.Thread(
@@ -194,9 +211,19 @@ def start_screen(
 
 
 def _run_backtest_job(job_id: int, strategy_id: int, params: dict) -> None:
+    import gc
+    import traceback
+
     cb = _make_cb(job_id)
     db = SessionLocal()
     try:
+        logger.info(
+            "backtest job %s start strategy=%s start=%s end=%s",
+            job_id,
+            strategy_id,
+            params.get("start"),
+            params.get("end"),
+        )
         cb(1, "init", "初始化回测任务")
         strategy = db.get(StrategyDef, strategy_id)
         if not strategy:
@@ -210,20 +237,18 @@ def _run_backtest_job(job_id: int, strategy_id: int, params: dict) -> None:
             on_progress=cb,
             existing_run_id=None,
         )
+        # 瘦结果：完整 equity/trades 已在 BacktestRun，避免 job 再驻留一份大 JSON
         result = {
             "run_id": run.id,
             "status": run.status,
             "error": run.error,
             "metrics": json.loads(run.metrics_json or "{}"),
-            "equity": json.loads(run.equity_json or "[]"),
-            "holdings": json.loads(run.holdings_json or "[]"),
-            "trades": json.loads(getattr(run, "trades_json", None) or "[]"),
             "params": json.loads(run.params_json or "{}"),
         }
         status = "done" if run.status == "done" else "failed"
         _set_progress(
             job_id,
-            100 if status == "done" else 100,
+            100,
             "done" if status == "done" else "failed",
             "回测完成" if status == "done" else (run.error or "回测失败"),
         )
@@ -234,23 +259,32 @@ def _run_backtest_job(job_id: int, strategy_id: int, params: dict) -> None:
             error=run.error or "",
             finished_at=datetime.utcnow(),
         )
+        logger.info("backtest job %s %s run_id=%s", job_id, status, run.id)
+    except MemoryError:
+        logger.exception("backtest job %s OOM", job_id)
+        msg = "内存不足：请缩小回测区间或减少因子数量；日志见 data/xquant.log"
+        _set_progress(job_id, 100, "failed", msg)
+        _update_job(job_id, status="failed", error=msg, finished_at=datetime.utcnow())
     except Exception as e:
         logger.exception("backtest job %s failed", job_id)
-        _set_progress(job_id, 100, "failed", f"失败: {e}")
+        tb = traceback.format_exc(limit=8)
+        msg = f"{e}"
+        _set_progress(job_id, 100, "failed", f"失败: {msg}")
         _update_job(
             job_id,
             status="failed",
-            error=str(e),
+            error=f"{msg}\n{tb}",
             finished_at=datetime.utcnow(),
         )
     finally:
         db.close()
-        with _lock:
-            if _active.get("backtest") == job_id:
-                _active.pop("backtest", None)
+        gc.collect()
+        runtime_guard.release("backtest", job_id)
 
 
 def _run_screen_job(job_id: int, strategy_id: int, params: dict) -> None:
+    import gc
+
     cb = _make_cb(job_id)
     db = SessionLocal()
     try:
@@ -284,6 +318,5 @@ def _run_screen_job(job_id: int, strategy_id: int, params: dict) -> None:
         )
     finally:
         db.close()
-        with _lock:
-            if _active.get("screen") == job_id:
-                _active.pop("screen", None)
+        gc.collect()
+        runtime_guard.release("screen", job_id)

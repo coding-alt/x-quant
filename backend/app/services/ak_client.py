@@ -4,21 +4,30 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pandas as pd
 
 logger = logging.getLogger(__name__)
 
 _CODE_RE = re.compile(r"^\d{6}$")
+DEFAULT_START = "2010-01-01"
 
 
-def fetch_kline(symbol: str, lookback_days: int = 800) -> pd.DataFrame:
+def fetch_kline(
+    symbol: str,
+    lookback_days: int = 0,
+    start_date: str | None = None,
+) -> pd.DataFrame:
     import akshare as ak
 
     end = datetime.now()
-    start = end - timedelta(days=int(lookback_days * 1.6))
-    start_s = start.strftime("%Y%m%d")
+    if start_date:
+        start_s = start_date.replace("-", "")[:8]
+    elif lookback_days and lookback_days > 0:
+        start_s = (end - pd.Timedelta(days=int(lookback_days * 1.6))).strftime("%Y%m%d")
+    else:
+        start_s = DEFAULT_START.replace("-", "")
     end_s = end.strftime("%Y%m%d")
 
     try:
@@ -52,7 +61,63 @@ def fetch_kline(symbol: str, lookback_days: int = 800) -> pd.DataFrame:
     df["symbol"] = symbol
     df["source"] = "akshare"
     cols = ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "source"]
-    return df[cols].dropna().tail(lookback_days)
+    out = df[cols].dropna()
+    if start_date:
+        out = out[out["trade_date"] >= start_date[:10]]
+    return out.reset_index(drop=True)
+
+
+def fetch_index_kline(
+    symbol: str,
+    lookback_days: int = 0,
+    start_date: str | None = None,
+) -> pd.DataFrame:
+    """拉取指数日线。symbol 形如 000300.SH。"""
+    import akshare as ak
+
+    from .indices import to_ak_index_symbol
+
+    ak_sym = to_ak_index_symbol(symbol)
+    try:
+        df = ak.stock_zh_index_daily(symbol=ak_sym)
+    except Exception as e:
+        logger.warning("akshare index fetch failed %s (%s): %s", symbol, ak_sym, e)
+        return pd.DataFrame()
+
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    # 兼容 date / 日期
+    if "date" in df.columns:
+        df = df.rename(columns={"date": "trade_date"})
+    elif "日期" in df.columns:
+        df = df.rename(
+            columns={
+                "日期": "trade_date",
+                "开盘": "open",
+                "收盘": "close",
+                "最高": "high",
+                "最低": "low",
+                "成交量": "volume",
+            }
+        )
+    df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
+    for c in ("open", "high", "low", "close", "volume"):
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    if "amount" not in df.columns:
+        df["amount"] = 0.0
+    else:
+        df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
+    df["symbol"] = symbol
+    df["source"] = "akshare"
+    cols = ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "source"]
+    out = df[cols].dropna(subset=["trade_date", "close"])
+    cut = (start_date or DEFAULT_START)[:10]
+    out = out[out["trade_date"] >= cut]
+    if lookback_days and lookback_days > 0 and not start_date:
+        out = out.tail(lookback_days)
+    return out.reset_index(drop=True)
 
 
 def fetch_spot_names() -> dict[str, str]:

@@ -63,6 +63,15 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
               borderRadius: 10,
               fontFamily: 'Inter, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif',
             },
+            components: {
+              Select: {
+                optionSelectedBg: "rgba(56, 189, 248, 0.16)",
+                optionActiveBg: "rgba(56, 189, 248, 0.10)",
+                selectorBg: "#1a2230",
+                multipleItemBg: "transparent",
+                multipleItemBorderColor: "transparent",
+              },
+            },
           }
         : {
             algorithm: antTheme.defaultAlgorithm,
@@ -76,6 +85,15 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
               colorTextSecondary: "#67708a",
               borderRadius: 10,
               fontFamily: 'Inter, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif',
+            },
+            components: {
+              Select: {
+                optionSelectedBg: "rgba(37, 99, 235, 0.12)",
+                optionActiveBg: "rgba(37, 99, 235, 0.08)",
+                selectorBg: "#f4f6fb",
+                multipleItemBg: "transparent",
+                multipleItemBorderColor: "transparent",
+              },
             },
           },
     [mode],

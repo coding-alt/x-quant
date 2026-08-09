@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 import numpy as np
 import pandas as pd
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..config import settings
 from ..models import BacktestRun, FactorDef, Instrument, StrategyDef
 from .data_hub import load_panel
 from .expr_engine import eval_on_panel
 
+logger = logging.getLogger(__name__)
+
 ProgressCb = Callable[[int, str, str], None]
+
+# 因子最大窗口约 60 交易日；日历预热留足余量
+FACTOR_LOOKBACK_DAYS = 180
 
 
 @dataclass
@@ -32,6 +41,62 @@ def _noop_progress(percent: int, stage: str, message: str) -> None:
     return None
 
 
+def resolve_backtest_window(
+    db: Session,
+    start: str | None,
+    end: str | None,
+) -> tuple[str, str]:
+    """钳制回测区间：缺省用最近 N 年；跨度超过上限则截断起点。"""
+    row = db.execute(text("SELECT min(trade_date), max(trade_date) FROM daily_bars")).one()
+    db_min = str(row[0])[:10] if row and row[0] is not None else None
+    db_max = str(row[1])[:10] if row and row[1] is not None else None
+    if not db_max:
+        raise ValueError("库内无行情，请先同步数据")
+
+    end_ts = pd.Timestamp(end[:10] if end else db_max)
+    if end_ts > pd.Timestamp(db_max):
+        end_ts = pd.Timestamp(db_max)
+
+    if start:
+        start_ts = pd.Timestamp(start[:10])
+    else:
+        start_ts = end_ts - pd.DateOffset(years=int(settings.backtest_default_years))
+
+    if db_min and start_ts < pd.Timestamp(db_min):
+        start_ts = pd.Timestamp(db_min)
+
+    max_days = max(int(settings.backtest_max_calendar_days), 60)
+    if (end_ts - start_ts).days > max_days:
+        start_ts = end_ts - pd.Timedelta(days=max_days)
+        if db_min and start_ts < pd.Timestamp(db_min):
+            start_ts = pd.Timestamp(db_min)
+
+    if start_ts >= end_ts:
+        raise ValueError("回测区间无效：开始日期必须早于结束日期")
+
+    return start_ts.strftime("%Y-%m-%d"), end_ts.strftime("%Y-%m-%d")
+
+
+def _cross_contrib(part: pd.DataFrame, col: str, weight: float) -> pd.DataFrame:
+    """单因子截面 z-score 贡献（与历史语义一致）。"""
+    g = part.groupby("trade_date", sort=False)[col]
+    mu = g.transform("mean")
+    sd = g.transform("std")
+    x = part[col]
+    valid_sd = sd.notna() & (sd > 0)
+    z = (x - mu) / sd
+    fallback = x.fillna(0.0)
+    contrib = z.where(valid_sd, fallback)
+    contrib = contrib.mask(valid_sd & x.isna(), np.nan)
+    return pd.DataFrame(
+        {
+            "symbol": part["symbol"].astype(str).to_numpy(),
+            "trade_date": part["trade_date"].to_numpy(copy=False),
+            "score": (contrib * float(weight)).astype(np.float32).to_numpy(),
+        }
+    )
+
+
 def _score_panel(
     db: Session,
     factor_names: list[str],
@@ -40,12 +105,18 @@ def _score_panel(
     progress_from: int = 10,
     progress_to: int = 75,
     panel: pd.DataFrame | None = None,
+    score_start: str | None = None,
+    score_end: str | None = None,
 ) -> pd.DataFrame:
     progress = on_progress or _noop_progress
     if panel is None:
         progress(progress_from, "load", "正在加载行情面板…")
         panel = load_panel(
             db,
+            start=score_start,
+            end=score_end,
+            lookback_calendar_days=FACTOR_LOOKBACK_DAYS,
+            enforce_max_rows=True,
             on_progress=lambda p, msg: progress(
                 progress_from + int(8 * p / 100),
                 "load",
@@ -67,7 +138,8 @@ def _score_panel(
     if len(weights) != len(factor_names):
         raise ValueError("weights 与 factor_names 长度不一致")
 
-    score = None
+    # 逐因子计算 → 截面贡献 → 累加，避免同时驻留多因子宽表
+    score: pd.DataFrame | None = None
     span = max(progress_to - progress_from - 15, 10)
     for i, (name, w) in enumerate(zip(factor_names, weights)):
         fac = db.query(FactorDef).filter(FactorDef.name == name).one_or_none()
@@ -75,44 +147,40 @@ def _score_panel(
             raise ValueError(f"因子不存在: {name}")
         pct = progress_from + 8 + int(span * (i / max(len(factor_names), 1)))
         progress(pct, "factor", f"计算因子 {name}（{i + 1}/{len(factor_names)}）…")
-        part = eval_on_panel(fac.expression, panel, on_progress=lambda p, msg, _n=name: progress(
-            pct + int((span / max(len(factor_names), 1)) * p / 100),
-            "factor",
-            f"因子 {_n}：{msg}",
-        ))
+        part = eval_on_panel(
+            fac.expression,
+            panel,
+            on_progress=lambda p, msg, _n=name: progress(
+                pct + int((span / max(len(factor_names), 1)) * p / 100),
+                "factor",
+                f"因子 {_n}：{msg}",
+            ),
+        )
         part = part.rename(columns={"value": name})
+        if score_start:
+            part = part[part["trade_date"] >= pd.to_datetime(score_start)]
+        if score_end:
+            part = part[part["trade_date"] <= pd.to_datetime(score_end)]
+        if part.empty:
+            del part
+            continue
+        contrib = _cross_contrib(part, name, float(w))
+        del part
         if score is None:
-            score = part[["symbol", "trade_date", name]]
-            score[name] = score[name] * float(w)
+            score = contrib
         else:
-            score = score.merge(part[["symbol", "trade_date", name]], on=["symbol", "trade_date"], how="outer")
-            score[name] = score[name] * float(w)
+            score = score.merge(contrib, on=["symbol", "trade_date"], how="outer", suffixes=("", "_n"))
+            # NaN 传播语义与「先 outer 再逐列加」一致
+            score["score"] = score["score"] + score["score_n"]
+            score.drop(columns=["score_n"], inplace=True)
+            del contrib
+        gc.collect()
 
-    assert score is not None
-    cols = [c for c in score.columns if c not in ("symbol", "trade_date")]
-    progress(progress_to - 5, "cross", "截面标准化并合成得分…")
-    out_rows = []
-    dates = list(score.groupby("trade_date"))
-    for j, (dt, g) in enumerate(dates):
-        if j % max(len(dates) // 10, 1) == 0:
-            progress(
-                progress_to - 5 + int(5 * j / max(len(dates), 1)),
-                "cross",
-                f"截面处理 {j + 1}/{len(dates)} 个交易日…",
-            )
-        g = g.copy()
-        s = pd.Series(0.0, index=g.index)
-        for c in cols:
-            x = g[c]
-            mu, sd = x.mean(), x.std()
-            if sd and not np.isnan(sd) and sd > 0:
-                s = s + (x - mu) / sd
-            else:
-                s = s + x.fillna(0)
-        g["score"] = s
-        out_rows.append(g[["symbol", "trade_date", "score"]])
-    progress(progress_to, "cross", "因子得分合成完成")
-    return pd.concat(out_rows, ignore_index=True)
+    if score is None or score.empty:
+        return pd.DataFrame()
+
+    progress(progress_to, "cross", f"因子得分合成完成（{score['trade_date'].nunique()} 个交易日）")
+    return score.reset_index(drop=True)
 
 
 def run_topk_backtest(
@@ -131,21 +199,59 @@ def run_topk_backtest(
     topk = int(cfg.get("topk", 5))
     rebalance_days = int(cfg.get("rebalance_days", 5))
 
+    try:
+        start, end = resolve_backtest_window(db, start, end)
+    except ValueError as e:
+        run = BacktestRun(
+            strategy_id=strategy.id,
+            status="failed",
+            error=str(e),
+            params_json=json.dumps({"start": start, "end": end, "cost_bps": cost_bps, **cfg}, ensure_ascii=False),
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return run
+
     progress(2, "init", f"策略「{strategy.name}」· 因子 {', '.join(factor_names)}")
-    progress(3, "load", "正在加载行情面板…")
-    panel = load_panel(
-        db,
-        on_progress=lambda p, msg: progress(3 + int(12 * p / 100), "load", msg),
-    )
-    scores = _score_panel(
-        db,
-        factor_names,
-        weights,
-        on_progress=progress,
-        progress_from=15,
-        progress_to=70,
-        panel=panel,
-    )
+    progress(3, "load", f"按区间加载行情 {start} ~ {end}…")
+    panel_symbols = 0
+    panel_bars = 0
+    try:
+        panel = load_panel(
+            db,
+            start=start,
+            end=end,
+            lookback_calendar_days=FACTOR_LOOKBACK_DAYS,
+            enforce_max_rows=True,
+            on_progress=lambda p, msg: progress(3 + int(12 * p / 100), "load", msg),
+        )
+        panel_symbols = int(panel["symbol"].nunique()) if not panel.empty else 0
+        panel_bars = int(len(panel))
+        scores = _score_panel(
+            db,
+            factor_names,
+            weights,
+            on_progress=progress,
+            progress_from=15,
+            progress_to=70,
+            panel=panel,
+            score_start=start,
+            score_end=end,
+        )
+    except MemoryError as e:
+        logger.exception("backtest OOM")
+        run = BacktestRun(
+            strategy_id=strategy.id,
+            status="failed",
+            error=str(e) or "内存不足：请缩小回测区间或减少因子数量后重试",
+            params_json=json.dumps({"start": start, "end": end, "cost_bps": cost_bps, **cfg}, ensure_ascii=False),
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return run
+
     progress(72, "panel", "准备价格矩阵…")
     if scores.empty or panel.empty:
         run = BacktestRun(
@@ -158,15 +264,29 @@ def run_topk_backtest(
         db.refresh(run)
         return run
 
-    prices = panel.pivot(index="trade_date", columns="symbol", values="close").sort_index()
-    score_wide = scores.pivot(index="trade_date", columns="symbol", values="score").reindex(prices.index)
+    # 只保留交易区间收盘价，立刻释放完整 panel（含因子预热段）
+    start_ts = pd.to_datetime(start)
+    end_ts = pd.to_datetime(end)
+    close_long = panel.loc[
+        (panel["trade_date"] >= start_ts) & (panel["trade_date"] <= end_ts),
+        ["symbol", "trade_date", "close"],
+    ].copy()
+    del panel
+    gc.collect()
 
-    if start:
-        prices = prices.loc[pd.to_datetime(start) :]
-        score_wide = score_wide.loc[prices.index]
-    if end:
-        prices = prices.loc[: pd.to_datetime(end)]
-        score_wide = score_wide.loc[prices.index]
+    prices = (
+        close_long.pivot(index="trade_date", columns="symbol", values="close")
+        .sort_index()
+        .astype(np.float32)
+    )
+    del close_long
+    score_wide = (
+        scores.pivot(index="trade_date", columns="symbol", values="score")
+        .reindex(prices.index)
+        .astype(np.float32)
+    )
+    del scores
+    gc.collect()
 
     dates = list(prices.index)
     if len(dates) < rebalance_days + 2:
@@ -181,9 +301,8 @@ def run_topk_backtest(
     equity = []
     holdings_log = []
     trades: list[dict] = []
-    # symbol -> {buy_date, buy_price}
     open_pos: dict[str, dict] = {}
-    prev_weights = pd.Series(dtype=float)
+    prev_weights = pd.Series(dtype=np.float32)
     rets = []
     turnovers = []
 
@@ -217,15 +336,21 @@ def run_topk_backtest(
             )
         if i % rebalance_days == 0:
             row = score_wide.loc[dt].dropna()
-            picks = row.nlargest(topk).index.tolist()
-            w = pd.Series(1.0 / max(len(picks), 1), index=picks)
+            if row.empty:
+                picks = []
+            else:
+                ranked = row.sort_values(ascending=False)
+                tmp = ranked.reset_index()
+                tmp.columns = ["symbol", "score"]
+                tmp = tmp.sort_values(["score", "symbol"], ascending=[False, True], kind="mergesort")
+                picks = tmp["symbol"].head(topk).tolist()
+            w = pd.Series(np.float32(1.0 / max(len(picks), 1)), index=picks, dtype=np.float32)
             turnover = (
                 w.reindex(prev_weights.index.union(w.index)).fillna(0)
                 - prev_weights.reindex(w.index.union(prev_weights.index)).fillna(0)
             ).abs().sum() / 2
-            cost = turnover * (cost_bps / 10000.0)
+            cost = float(turnover) * (cost_bps / 10000.0)
 
-            # 调仓日：卖出不再持有的标的（以当日收盘价结算）
             new_set = set(picks)
             for sym in list(open_pos.keys()):
                 if sym not in new_set:
@@ -235,7 +360,6 @@ def run_topk_backtest(
                     else:
                         open_pos.pop(sym, None)
 
-            # 买入新增标的（以次日开盘近似：用次日收盘，与净值路径一致）
             entry_dt = dates[i + 1]
             entry_date = str(pd.Timestamp(entry_dt).date())
             for sym in picks:
@@ -247,7 +371,7 @@ def run_topk_backtest(
                 open_pos[sym] = {"buy_date": entry_date, "buy_price": float(px)}
 
             prev_weights = w
-            turnovers.append(turnover)
+            turnovers.append(float(turnover))
             holdings_log.append({"date": str(pd.Timestamp(dt).date()), "holdings": picks})
         else:
             cost = 0.0
@@ -268,14 +392,15 @@ def run_topk_backtest(
         rets.append(day_ret)
         equity.append({"date": str(dates[i + 1].date()), "equity": capital})
 
-    # 期末平仓
     last_dt = dates[-1]
     for sym in list(open_pos.keys()):
         px = prices.at[last_dt, sym] if sym in prices.columns else np.nan
         if pd.notna(px):
             _close_trade(sym, last_dt, float(px))
 
-    # 补名称
+    del prices, score_wide
+    gc.collect()
+
     syms = list({t["symbol"] for t in trades})
     name_map = {}
     if syms:
@@ -307,7 +432,18 @@ def run_topk_backtest(
     run = BacktestRun(
         strategy_id=strategy.id,
         status="done",
-        params_json=json.dumps({"start": start, "end": end, "cost_bps": cost_bps, **cfg}, ensure_ascii=False),
+        params_json=json.dumps(
+            {
+                "start": start,
+                "end": end,
+                "cost_bps": cost_bps,
+                **cfg,
+                "panel_symbols": panel_symbols,
+                "panel_bars": panel_bars,
+                "engine": "topk_v3_mem",
+            },
+            ensure_ascii=False,
+        ),
         metrics_json=json.dumps(asdict(metrics), ensure_ascii=False),
         equity_json=json.dumps(equity, ensure_ascii=False),
         holdings_json=json.dumps(holdings_log[-80:], ensure_ascii=False),
@@ -334,9 +470,24 @@ def screen_stocks(
     topk = int(limit or cfg.get("topk", 10))
 
     progress(2, "init", f"策略「{strategy.name}」· 选股 Top{topk}")
-    progress(3, "load", "正在加载行情面板…")
+    end = as_of or None
+    if end:
+        start = (pd.Timestamp(end) - pd.Timedelta(days=FACTOR_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    else:
+        end_row = db.execute(text("SELECT max(trade_date) FROM daily_bars")).scalar()
+        end = str(end_row) if end_row else None
+        start = (
+            (pd.Timestamp(end) - pd.Timedelta(days=FACTOR_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+            if end
+            else None
+        )
+    progress(3, "load", f"加载选股窗口 {start or '…'} ~ {end or '…'}…")
     panel = load_panel(
         db,
+        start=start,
+        end=end,
+        lookback_calendar_days=0,
+        enforce_max_rows=True,
         on_progress=lambda p, msg: progress(3 + int(12 * p / 100), "load", msg),
     )
     scores = _score_panel(
@@ -347,7 +498,11 @@ def screen_stocks(
         progress_from=15,
         progress_to=85,
         panel=panel,
+        score_start=None,
+        score_end=end,
     )
+    del panel
+    gc.collect()
     if scores.empty:
         return []
 

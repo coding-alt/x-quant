@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Callable, Iterator
 
 import pandas as pd
 
@@ -21,7 +21,10 @@ FALLBACK_HOSTS = [
     ("180.153.18.170", 7709),
 ]
 
+# pytdx 单次上限
 MAX_BARS = 800
+# 2010 至今约 4000 交易日，留足余量
+MAX_PAGES = 12
 
 
 def _market_code(symbol: str) -> tuple[int, str]:
@@ -31,6 +34,32 @@ def _market_code(symbol: str) -> tuple[int, str]:
     if symbol.lower().startswith("bj") or s.startswith(("4", "8")):
         return 2, s
     return 0, s
+
+
+def _normalize_bars(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.rename(
+        columns={
+            "datetime": "trade_date",
+            "open": "open",
+            "high": "high",
+            "low": "low",
+            "close": "close",
+            "vol": "volume",
+            "amount": "amount",
+        }
+    )
+    df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
+    for c in ("open", "high", "low", "close", "volume", "amount"):
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    if "amount" not in df.columns:
+        df["amount"] = 0.0
+    df["symbol"] = symbol
+    df["source"] = "tdx"
+    cols = ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "source"]
+    return df[cols].dropna(subset=["trade_date", "close"])
 
 
 class TdxClient:
@@ -82,7 +111,7 @@ class TdxClient:
         if not api.connect(host, port, time_out=3):
             self._host = self._probe()
             if self._host is None:
-                raise ConnectionError("通达信重连失败")
+                raise ConnectionError("通达信服务器不可用")
             host, port = self._host
             if not api.connect(host, port, time_out=3):
                 raise ConnectionError("通达信连接失败")
@@ -94,31 +123,88 @@ class TdxClient:
             except Exception:
                 pass
 
-    def get_kline(self, symbol: str, count: int = 800) -> pd.DataFrame:
+    def _paged_kline(
+        self,
+        fetch_page: Callable[[object, int, int], list | None],
+        symbol_out: str,
+        start_date: str | None = None,
+        max_pages: int = MAX_PAGES,
+    ) -> pd.DataFrame:
+        """按 offset 分页拉取日线，直至早于 start_date 或无更多数据。"""
+        chunks: list[pd.DataFrame] = []
+        offset = 0
+        for _ in range(max_pages):
+            raw: list = []
+            # 每页独立连接，避免并发同步时长连接中断导致只拿到首屏 800 根
+            try:
+                with self.connect() as api:
+                    raw = fetch_page(api, offset, MAX_BARS) or []
+            except Exception as e:
+                logger.warning("tdx page offset=%s failed for %s: %s", offset, symbol_out, e)
+                break
+            if not raw:
+                break
+            part = _normalize_bars(pd.DataFrame(raw), symbol_out)
+            if part.empty:
+                break
+            chunks.append(part)
+            oldest = str(part["trade_date"].min())
+            if start_date and oldest <= start_date:
+                break
+            if len(raw) < MAX_BARS:
+                break
+            offset += MAX_BARS
+
+        if not chunks:
+            return pd.DataFrame()
+        df = pd.concat(chunks, ignore_index=True)
+        df = df.drop_duplicates(subset=["trade_date"], keep="last")
+        if start_date:
+            df = df[df["trade_date"] >= start_date]
+        return df.sort_values("trade_date").reset_index(drop=True)
+
+    def get_kline(
+        self,
+        symbol: str,
+        count: int = 800,
+        start_date: str | None = None,
+    ) -> pd.DataFrame:
         market, code = _market_code(symbol)
+
+        def fetch_page(api, offset: int, n: int):
+            return api.get_security_bars(9, market, code, offset, n)
+
+        if start_date:
+            return self._paged_kline(fetch_page, code, start_date=start_date)
+
+        # 兼容旧调用：单页最多 800
         count = min(count, MAX_BARS)
         with self.connect() as api:
-            raw = api.get_security_bars(9, market, code, 0, count)
-        if not raw:
-            return pd.DataFrame()
-        df = pd.DataFrame(raw)
-        df = df.rename(
-            columns={
-                "datetime": "trade_date",
-                "open": "open",
-                "high": "high",
-                "low": "low",
-                "close": "close",
-                "vol": "volume",
-                "amount": "amount",
-            }
-        )
-        df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
-        for c in ("open", "high", "low", "close", "volume", "amount"):
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-        df["symbol"] = code
-        df["source"] = "tdx"
-        return df[["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "source"]].dropna()
+            raw = fetch_page(api, 0, count) or []
+        return _normalize_bars(pd.DataFrame(raw), code) if raw else pd.DataFrame()
+
+    def get_index_kline(
+        self,
+        symbol: str,
+        count: int = 800,
+        start_date: str | None = None,
+    ) -> pd.DataFrame:
+        """指数 K 线。symbol 形如 000300.SH / 399006.SZ。"""
+        from .indices import parse_index_symbol
+
+        code, mkt = parse_index_symbol(symbol)
+        market = 1 if mkt == "SH" else (0 if mkt == "SZ" else 2)
+
+        def fetch_page(api, offset: int, n: int):
+            return api.get_index_bars(9, market, code, offset, n)
+
+        if start_date:
+            return self._paged_kline(fetch_page, symbol, start_date=start_date)
+
+        count = min(count, MAX_BARS)
+        with self.connect() as api:
+            raw = fetch_page(api, 0, count) or []
+        return _normalize_bars(pd.DataFrame(raw), symbol) if raw else pd.DataFrame()
 
     def list_stocks(self, limit: int = 100) -> list[dict]:
         with self.connect() as api:

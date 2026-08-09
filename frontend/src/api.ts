@@ -9,17 +9,22 @@ export type Instrument = {
   symbol: string;
   name: string;
   market?: string;
+  kind?: string;
 };
 
 export type DataStats = {
   instruments: number;
+  stocks?: number;
+  indices?: number;
   bars: number;
   factors?: number;
   sources: Record<string, number>;
   date_min?: string | null;
   date_max?: string | null;
+  sync_start_date?: string | null;
   symbols: string[];
   instruments_sample?: Instrument[];
+  indices_list?: Instrument[];
   symbols_truncated?: boolean;
 };
 
@@ -33,6 +38,8 @@ export type SyncJob = {
     fail?: number;
     rows?: number;
     mode?: string;
+    stocks?: number;
+    indices?: number;
     error?: string;
   };
   created_at?: string;

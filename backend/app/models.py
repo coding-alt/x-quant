@@ -12,6 +12,7 @@ class Instrument(Base):
     symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
     name: Mapped[str] = mapped_column(String(64), default="")
     market: Mapped[str] = mapped_column(String(8), default="SZ")
+    kind: Mapped[str] = mapped_column(String(16), default="stock")  # stock / index
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 

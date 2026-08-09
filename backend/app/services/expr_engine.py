@@ -15,7 +15,7 @@ class ExprError(ValueError):
 
 
 def _to_bool(s: pd.Series) -> pd.Series:
-    return s.astype(float)
+    return s.astype(np.float32, copy=False)
 
 
 class _Env:
@@ -26,7 +26,10 @@ class _Env:
         key = name.lstrip("$")
         if key not in self.frame.columns:
             raise ExprError(f"未知字段 ${key}")
-        return self.frame[key].astype(float)
+        col = self.frame[key]
+        if col.dtype == np.float32:
+            return col
+        return col.astype(np.float32, copy=False)
 
     def Ref(self, s: pd.Series, n: int) -> pd.Series:
         return s.groupby(level=0).shift(int(n)) if isinstance(s.index, pd.MultiIndex) else s.shift(int(n))
@@ -70,8 +73,8 @@ class _Env:
         def _slope(x: np.ndarray) -> float:
             if len(x) < 2:
                 return np.nan
-            y = np.asarray(x, dtype=float)
-            t = np.arange(len(y), dtype=float)
+            y = np.asarray(x, dtype=np.float64)
+            t = np.arange(len(y), dtype=np.float64)
             return float(np.polyfit(t, y, 1)[0])
 
         return s.rolling(int(n), min_periods=2).apply(_slope, raw=True)
@@ -80,8 +83,8 @@ class _Env:
         def _r2(x: np.ndarray) -> float:
             if len(x) < 2:
                 return np.nan
-            y = np.asarray(x, dtype=float)
-            t = np.arange(len(y), dtype=float)
+            y = np.asarray(x, dtype=np.float64)
+            t = np.arange(len(y), dtype=np.float64)
             coef = np.polyfit(t, y, 1)
             pred = coef[0] * t + coef[1]
             ss_res = ((y - pred) ** 2).sum()
@@ -94,8 +97,8 @@ class _Env:
         def _resi(x: np.ndarray) -> float:
             if len(x) < 2:
                 return np.nan
-            y = np.asarray(x, dtype=float)
-            t = np.arange(len(y), dtype=float)
+            y = np.asarray(x, dtype=np.float64)
+            t = np.arange(len(y), dtype=np.float64)
             coef = np.polyfit(t, y, 1)
             return float(y[-1] - (coef[0] * t[-1] + coef[1]))
 
@@ -119,13 +122,13 @@ class _Env:
 
     def DMA(self, s: pd.Series, a: Any) -> pd.Series:
         """通达信 DMA(X,A)：Y = A*X + (1-A)*Y[-1]，A 可为常数或序列（通常落在 0~1）。"""
-        x = s.astype(float).to_numpy()
+        x = s.astype(np.float64, copy=False).to_numpy()
         if np.isscalar(a):
-            alpha = np.full(len(x), float(a), dtype=float)
+            alpha = np.full(len(x), float(a), dtype=np.float64)
         else:
-            alpha = pd.Series(a, index=s.index).astype(float).to_numpy()
+            alpha = pd.Series(a, index=s.index).astype(np.float64, copy=False).to_numpy()
         alpha = np.clip(np.nan_to_num(alpha, nan=0.0), 0.0, 1.0)
-        y = np.empty(len(x), dtype=float)
+        y = np.empty(len(x), dtype=np.float64)
         y[:] = np.nan
         prev = np.nan
         for i in range(len(x)):
@@ -143,16 +146,16 @@ class _Env:
 
     def Cross(self, a: pd.Series, b: Any) -> pd.Series:
         """A 上穿 B：当日 A>B 且昨日 A<=B。"""
-        aa = a.astype(float)
-        bb = pd.Series(float(b) if np.isscalar(b) else b, index=aa.index).astype(float)
+        aa = a.astype(np.float32, copy=False)
+        bb = pd.Series(float(b) if np.isscalar(b) else b, index=aa.index).astype(np.float32)
         prev_a = aa.shift(1)
         prev_b = bb.shift(1)
-        return ((aa > bb) & (prev_a <= prev_b)).astype(float)
+        return ((aa > bb) & (prev_a <= prev_b)).astype(np.float32)
 
     def Filter(self, cond: pd.Series, n: int) -> pd.Series:
         """通达信 FILTER：条件成立后 N 根内不再重复输出。"""
         flags = (_to_bool(cond) > 0).to_numpy()
-        out = np.zeros(len(flags), dtype=float)
+        out = np.zeros(len(flags), dtype=np.float32)
         cool = 0
         n = max(int(n), 0)
         for i, hit in enumerate(flags):
@@ -167,19 +170,19 @@ class _Env:
     def And(self, a: Any, b: Any) -> pd.Series:
         aa = _to_bool(pd.Series(a))
         bb = _to_bool(pd.Series(b, index=aa.index))
-        return ((aa > 0) & (bb > 0)).astype(float)
+        return ((aa > 0) & (bb > 0)).astype(np.float32)
 
     def Or(self, a: Any, b: Any) -> pd.Series:
         aa = _to_bool(pd.Series(a))
         bb = _to_bool(pd.Series(b, index=aa.index))
-        return ((aa > 0) | (bb > 0)).astype(float)
+        return ((aa > 0) | (bb > 0)).astype(np.float32)
 
     def Not(self, a: Any) -> pd.Series:
         aa = _to_bool(pd.Series(a))
-        return (aa <= 0).astype(float)
+        return (aa <= 0).astype(np.float32)
 
     def Power(self, s: pd.Series, n: Any) -> pd.Series:
-        return s.astype(float) ** float(n)
+        return s.astype(np.float32, copy=False) ** float(n)
 
 
 _FEATURE_RE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)")
@@ -284,14 +287,17 @@ class _SafeEval(ast.NodeVisitor):
             out = results[0]
             for r in results[1:]:
                 out = out & r
-            return out.astype(float)
+            return out.astype(np.float32)
         raise ExprError(f"不支持的语法: {type(node).__name__}")
 
 
 def eval_expression(expr: str, df: pd.DataFrame) -> pd.Series:
     """对单标的按时间排序的 OHLCV DataFrame 计算表达式。"""
-    data = df.copy()
-    if "vwap" not in data.columns:
+    # 避免无谓整表 copy：仅在缺 vwap 时浅包装一列
+    if "vwap" in df.columns:
+        data = df
+    else:
+        data = df.copy(deep=False)
         data["vwap"] = data["close"]
     env = _Env(data)
     rewritten = _rewrite(expr)
@@ -299,30 +305,57 @@ def eval_expression(expr: str, df: pd.DataFrame) -> pd.Series:
     value = _SafeEval(env).visit(tree)
     if not isinstance(value, pd.Series):
         value = pd.Series(value, index=data.index)
-    return value.astype(float)
+    if value.dtype != np.float32:
+        return value.astype(np.float32, copy=False)
+    return value
 
 
 def eval_on_panel(expr: str, panel: pd.DataFrame, on_progress=None) -> pd.DataFrame:
-    """panel 需含 symbol, trade_date, ohlcv。返回 symbol/trade_date/value。"""
-    rows = []
-    groups = list(panel.groupby("symbol", sort=False))
-    total = max(len(groups), 1)
-    for i, (symbol, g) in enumerate(groups):
-        g = g.sort_values("trade_date").reset_index(drop=True)
+    """panel 需含 symbol, trade_date, ohlcv。返回 symbol/trade_date/value。
+
+    信任 load_panel 的 ORDER BY symbol, trade_date；按标的流式计算后一次性组装，
+    避免 list(groupby) + 每标的 DataFrame + 巨型 concat。
+    """
+    if panel.empty:
+        return pd.DataFrame(columns=["symbol", "trade_date", "value"])
+
+    total = int(panel["symbol"].nunique()) or 1
+    done = 0
+    chunks_sym: list[Any] = []
+    chunks_len: list[int] = []
+    chunks_dt: list[np.ndarray] = []
+    chunks_val: list[np.ndarray] = []
+
+    for symbol, g in panel.groupby("symbol", sort=False, observed=True):
+        done += 1
         try:
             s = eval_expression(expr, g)
         except Exception:
+            if on_progress and (done % max(total // 20, 1) == 0 or done == total):
+                on_progress(int(100 * done / total), f"已处理 {done}/{total} 只标的")
             continue
-        part = pd.DataFrame(
-            {
-                "symbol": symbol,
-                "trade_date": g["trade_date"].values,
-                "value": s.values,
-            }
-        )
-        rows.append(part)
-        if on_progress and (i % max(total // 20, 1) == 0 or i + 1 == total):
-            on_progress(int(100 * (i + 1) / total), f"已处理 {i + 1}/{total} 只标的")
-    if not rows:
+        chunks_sym.append(symbol)
+        chunks_len.append(len(g))
+        chunks_dt.append(g["trade_date"].to_numpy(copy=False))
+        chunks_val.append(np.asarray(s.to_numpy(dtype=np.float32, copy=False)))
+        if on_progress and (done % max(total // 20, 1) == 0 or done == total):
+            on_progress(int(100 * done / total), f"已处理 {done}/{total} 只标的")
+
+    if not chunks_dt:
         return pd.DataFrame(columns=["symbol", "trade_date", "value"])
-    return pd.concat(rows, ignore_index=True)
+
+    dates = np.concatenate(chunks_dt)
+    values = np.concatenate(chunks_val)
+    symbols_out = np.empty(values.shape[0], dtype=object)
+    offset = 0
+    for sym, n in zip(chunks_sym, chunks_len):
+        symbols_out[offset : offset + n] = sym
+        offset += n
+
+    return pd.DataFrame(
+        {
+            "symbol": pd.Categorical(symbols_out),
+            "trade_date": dates,
+            "value": values,
+        }
+    )
