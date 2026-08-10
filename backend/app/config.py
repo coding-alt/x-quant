@@ -27,7 +27,8 @@ class Settings(BaseSettings):
     # 未指定区间时默认回看年数
     backtest_default_years: int = 2
     # 面板行数软上限（含因子预热）；估算超过则拒绝，避免 pandas 爆内存
-    panel_max_rows: int = 3_500_000
+    # 约覆盖「2 年 + 预热」× 主板/创业板/科创板；再大请缩小股票池
+    panel_max_rows: int = 4_200_000
     # 因子预览护栏
     factor_preview_max_symbols: int = 40
     factor_preview_lookback_days: int = 180

@@ -17,6 +17,7 @@ from ..config import settings
 from ..models import BacktestRun, FactorDef, Instrument, StrategyDef
 from .data_hub import load_panel
 from .expr_engine import eval_on_panel
+from .universe import resolve_boards
 
 logger = logging.getLogger(__name__)
 
@@ -191,6 +192,7 @@ def run_topk_backtest(
     cost_bps: float = 10.0,
     on_progress: ProgressCb | None = None,
     existing_run_id: int | None = None,
+    boards: list[str] | None = None,
 ) -> BacktestRun:
     progress = on_progress or _noop_progress
     cfg = json.loads(strategy.config_json or "{}")
@@ -198,6 +200,7 @@ def run_topk_backtest(
     weights = cfg.get("weights")
     topk = int(cfg.get("topk", 5))
     rebalance_days = int(cfg.get("rebalance_days", 5))
+    board_keys, board_labels = resolve_boards(boards)
 
     try:
         start, end = resolve_backtest_window(db, start, end)
@@ -206,15 +209,26 @@ def run_topk_backtest(
             strategy_id=strategy.id,
             status="failed",
             error=str(e),
-            params_json=json.dumps({"start": start, "end": end, "cost_bps": cost_bps, **cfg}, ensure_ascii=False),
+            params_json=json.dumps(
+                {
+                    "start": start,
+                    "end": end,
+                    "cost_bps": cost_bps,
+                    "boards": board_keys,
+                    "board_labels": board_labels,
+                    **cfg,
+                },
+                ensure_ascii=False,
+            ),
         )
         db.add(run)
         db.commit()
         db.refresh(run)
         return run
 
-    progress(2, "init", f"策略「{strategy.name}」· 因子 {', '.join(factor_names)}")
-    progress(3, "load", f"按区间加载行情 {start} ~ {end}…")
+    pool_desc = "、".join(board_labels) if board_labels else "全A"
+    progress(2, "init", f"策略「{strategy.name}」· 股票池 {pool_desc} · 因子 {', '.join(factor_names)}")
+    progress(3, "load", f"按区间加载行情 {start} ~ {end}（{pool_desc}）…")
     panel_symbols = 0
     panel_bars = 0
     try:
@@ -224,6 +238,7 @@ def run_topk_backtest(
             end=end,
             lookback_calendar_days=FACTOR_LOOKBACK_DAYS,
             enforce_max_rows=True,
+            board_keys=board_keys,
             on_progress=lambda p, msg: progress(3 + int(12 * p / 100), "load", msg),
         )
         panel_symbols = int(panel["symbol"].nunique()) if not panel.empty else 0
@@ -437,6 +452,8 @@ def run_topk_backtest(
                 "start": start,
                 "end": end,
                 "cost_bps": cost_bps,
+                "boards": board_keys,
+                "board_labels": board_labels,
                 **cfg,
                 "panel_symbols": panel_symbols,
                 "panel_bars": panel_bars,
@@ -462,14 +479,19 @@ def screen_stocks(
     as_of: str | None = None,
     limit: int | None = None,
     on_progress: ProgressCb | None = None,
+    boards: list[str] | None = None,
 ) -> list[dict]:
     progress = on_progress or _noop_progress
     cfg = json.loads(strategy.config_json or "{}")
     factor_names = cfg.get("factors") or ["MA20"]
     weights = cfg.get("weights")
-    topk = int(limit or cfg.get("topk", 10))
+    # limit 显式传入时优先；否则用策略 config.topk（与回测持仓数一致）
+    topk = int(limit) if limit is not None else int(cfg.get("topk", 5))
+    topk = max(1, topk)
+    board_keys, board_labels = resolve_boards(boards)
+    pool_desc = "、".join(board_labels) if board_labels else "全A"
 
-    progress(2, "init", f"策略「{strategy.name}」· 选股 Top{topk}")
+    progress(2, "init", f"策略「{strategy.name}」· 股票池 {pool_desc} · 选股 Top{topk}")
     end = as_of or None
     if end:
         start = (pd.Timestamp(end) - pd.Timedelta(days=FACTOR_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
@@ -481,13 +503,14 @@ def screen_stocks(
             if end
             else None
         )
-    progress(3, "load", f"加载选股窗口 {start or '…'} ~ {end or '…'}…")
+    progress(3, "load", f"加载选股窗口 {start or '…'} ~ {end or '…'}（{pool_desc}）…")
     panel = load_panel(
         db,
         start=start,
         end=end,
         lookback_calendar_days=0,
         enforce_max_rows=True,
+        board_keys=board_keys,
         on_progress=lambda p, msg: progress(3 + int(12 * p / 100), "load", msg),
     )
     scores = _score_panel(

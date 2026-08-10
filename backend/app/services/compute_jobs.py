@@ -112,6 +112,7 @@ def start_backtest(
     start: str | None = None,
     end: str | None = None,
     cost_bps: float = 10.0,
+    boards: list[str] | None = None,
 ) -> dict:
     strategy = db.get(StrategyDef, strategy_id)
     if not strategy:
@@ -148,7 +149,13 @@ def start_backtest(
                 }
             raise ValueError(blocked)
 
-    params = {"start": start, "end": end, "cost_bps": cost_bps, "strategy_id": strategy_id}
+    params = {
+        "start": start,
+        "end": end,
+        "cost_bps": cost_bps,
+        "strategy_id": strategy_id,
+        "boards": boards,
+    }
     thread = threading.Thread(
         target=_run_backtest_job,
         args=(job.id, strategy_id, params),
@@ -164,6 +171,7 @@ def start_screen(
     strategy_id: int,
     as_of: str | None = None,
     limit: int | None = None,
+    boards: list[str] | None = None,
 ) -> dict:
     strategy = db.get(StrategyDef, strategy_id)
     if not strategy:
@@ -199,7 +207,7 @@ def start_screen(
                 }
             raise ValueError(blocked)
 
-    params = {"as_of": as_of, "limit": limit, "strategy_id": strategy_id}
+    params = {"as_of": as_of, "limit": limit, "strategy_id": strategy_id, "boards": boards}
     thread = threading.Thread(
         target=_run_screen_job,
         args=(job.id, strategy_id, params),
@@ -236,6 +244,7 @@ def _run_backtest_job(job_id: int, strategy_id: int, params: dict) -> None:
             cost_bps=float(params.get("cost_bps") or 10.0),
             on_progress=cb,
             existing_run_id=None,
+            boards=params.get("boards"),
         )
         # 瘦结果：完整 equity/trades 已在 BacktestRun，避免 job 再驻留一份大 JSON
         result = {
@@ -298,6 +307,7 @@ def _run_screen_job(job_id: int, strategy_id: int, params: dict) -> None:
             as_of=params.get("as_of"),
             limit=params.get("limit"),
             on_progress=cb,
+            boards=params.get("boards"),
         )
         result = {"picks": picks}
         _set_progress(job_id, 100, "done", f"选股完成，共 {len(picks)} 只")

@@ -20,6 +20,7 @@ from . import ak_client
 from . import runtime_guard
 from .indices import MAJOR_INDICES, is_index_symbol
 from .tdx_client import tdx_client
+from .universe import board_like_sql, search_patterns_for_query
 
 logger = logging.getLogger(__name__)
 
@@ -501,8 +502,12 @@ def estimate_panel_rows(
     start: str | None = None,
     end: str | None = None,
     lookback_calendar_days: int = 180,
+    board_keys: list[str] | None = None,
 ) -> int:
-    """估算 load_panel 将读取的行数（用于回测前护栏）。"""
+    """估算 load_panel 将读取的行数（用于回测前护栏）。
+
+    board_keys=None 表示不按板块过滤；传入列表则按号段限制。
+    """
     load_start = _panel_load_start(start, lookback_calendar_days)
     params: dict = {}
     if symbols:
@@ -516,6 +521,9 @@ def estimate_panel_rows(
         if end:
             where.append("trade_date <= :end")
             params["end"] = end[:10]
+        board_sql = board_like_sql("symbol", board_keys, params)
+        if board_sql:
+            where.append(board_sql)
         sql = f"SELECT COUNT(*) FROM daily_bars WHERE {' AND '.join(where)}"
     elif include_indices:
         where = []
@@ -536,6 +544,9 @@ def estimate_panel_rows(
         if end:
             where.append("b.trade_date <= :end")
             params["end"] = end[:10]
+        board_sql = board_like_sql("b.symbol", board_keys, params)
+        if board_sql:
+            where.append(board_sql)
         sql = (
             "SELECT COUNT(*) FROM daily_bars b "
             "LEFT JOIN instruments i ON i.symbol = b.symbol "
@@ -555,11 +566,13 @@ def load_panel(
     end: str | None = None,
     lookback_calendar_days: int = 180,
     enforce_max_rows: bool = False,
+    board_keys: list[str] | None = None,
 ) -> pd.DataFrame:
     """快速加载日线面板（pd.read_sql，避免 ORM 逐行开销）。
 
     默认排除指数（kind=index），避免选股/回测混入基准代码。
     显式传入 symbols 时按列表加载（可含指数）。
+    board_keys：板块 key 列表；None 表示不按板块过滤。
     start/end：按区间加载；start 会再往前扩 lookback_calendar_days，供滚动因子预热。
     内存优化：SQL 内算 vwap、丢掉 amount、float32 + category(symbol)。
     """
@@ -583,6 +596,9 @@ def load_panel(
         if end:
             where.append("trade_date <= :end")
             params["end"] = end[:10]
+        board_sql = board_like_sql("symbol", board_keys, params)
+        if board_sql:
+            where.append(board_sql)
         sql = (
             f"SELECT symbol, trade_date, open, high, low, close, volume, {vwap_expr} "
             f"FROM daily_bars WHERE {' AND '.join(where)} "
@@ -611,6 +627,9 @@ def load_panel(
         if end:
             stock_where.append("b.trade_date <= :end")
             params["end"] = end[:10]
+        board_sql = board_like_sql("b.symbol", board_keys, params)
+        if board_sql:
+            stock_where.append(board_sql)
         sql = (
             "SELECT b.symbol, b.trade_date, b.open, b.high, b.low, b.close, b.volume, "
             f"{vwap_expr_b} "
@@ -628,12 +647,13 @@ def load_panel(
             start=start,
             end=end,
             lookback_calendar_days=lookback_calendar_days,
+            board_keys=board_keys,
         )
         max_rows = int(settings.panel_max_rows)
         if est > max_rows:
             raise MemoryError(
                 f"行情面板约 {est:,} 行，超过安全上限 {max_rows:,}。"
-                f"请缩短回测区间（建议 ≤ {settings.backtest_max_calendar_days} 天）或减少股票池"
+                f"请缩短回测区间、或取消部分板块（主板/创业板/科创板/北交所）以缩小股票池"
             )
         if on_progress:
             on_progress(3, f"预估加载 {est:,} 行（上限 {max_rows:,}）")
@@ -761,26 +781,11 @@ def stats(db: Session) -> dict:
     return dict(out)
 
 
-# 板块别名 → 代码前缀（A 股常见号段）
-_BOARD_SYMBOL_PATTERNS: dict[str, tuple[str, ...]] = {
-    "科创板": ("688%",),
-    "科创": ("688%",),
-    "kcb": ("688%",),
-    "star": ("688%",),
-    "创业板": ("300%", "301%"),
-    "chinext": ("300%", "301%"),
-    "北交所": ("8%", "4%"),
-    "北证": ("8%", "4%"),
-    "主板": ("000%", "001%", "002%", "003%", "600%", "601%", "603%", "605%"),
-}
-
-
 def _instrument_search_filter(q: str):
     raw = (q or "").strip()
     if not raw:
         return None
-    key = raw.lower()
-    patterns = _BOARD_SYMBOL_PATTERNS.get(raw) or _BOARD_SYMBOL_PATTERNS.get(key)
+    patterns = search_patterns_for_query(raw)
     if patterns:
         return or_(*[Instrument.symbol.like(p) for p in patterns])
     # 纯数字/代码前缀：优先前缀匹配，避免 688 命中 000688 却挤掉科创板

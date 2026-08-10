@@ -38,12 +38,15 @@ class BacktestRequest(BaseModel):
     start: str | None = None
     end: str | None = None
     cost_bps: float = 10.0
+    # 股票池板块：main/chinext/star/bse；传 ["all"] 为全 A
+    boards: list[str] | None = None
 
 
 class ScreenRequest(BaseModel):
     strategy_id: int
     as_of: str | None = None
     limit: int | None = None
+    boards: list[str] | None = None
 
 
 def _strategy_dict(r: StrategyDef) -> dict:
@@ -140,6 +143,13 @@ def delete_strategy(strategy_id: int, db: Session = Depends(get_db)):
     return {"ok": True, "id": strategy_id}
 
 
+@router.get("/universe/boards")
+def universe_boards():
+    from ..services.universe import list_boards
+
+    return {"items": list_boards()}
+
+
 @router.post("/backtest/run")
 def run_backtest(body: BacktestRequest, db: Session = Depends(get_db)):
     try:
@@ -149,6 +159,7 @@ def run_backtest(body: BacktestRequest, db: Session = Depends(get_db)):
             start=body.start,
             end=body.end,
             cost_bps=body.cost_bps,
+            boards=body.boards,
         )
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
@@ -329,6 +340,7 @@ def screen(body: ScreenRequest, db: Session = Depends(get_db)):
             strategy_id=body.strategy_id,
             as_of=body.as_of,
             limit=body.limit,
+            boards=body.boards,
         )
     except ValueError as e:
         raise HTTPException(400, str(e)) from e

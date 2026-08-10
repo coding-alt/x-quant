@@ -29,6 +29,14 @@ const DEFAULT_BENCHMARK = "000300.SH";
 const HIST_PAGE_SIZE = 8;
 const STOCK_PAGE_SIZE = 50;
 
+const UNIVERSE_BOARDS: { key: string; label: string }[] = [
+  { key: "main", label: "主板" },
+  { key: "chinext", label: "创业板" },
+  { key: "star", label: "科创板" },
+  { key: "bse", label: "北交所" },
+];
+const DEFAULT_BT_BOARDS = ["main", "chinext", "star"];
+
 type QuoteBar = {
   trade_date: string;
   open: number;
@@ -117,6 +125,7 @@ export default function App() {
   const [backtestHistory, setBacktestHistory] = useState<BacktestListItem[]>([]);
   const [trades, setTrades] = useState<BacktestTrade[]>([]);
   const [btRange, setBtRange] = useState<[Dayjs, Dayjs] | null>(null);
+  const [btBoards, setBtBoards] = useState<string[]>(DEFAULT_BT_BOARDS);
   const [picks, setPicks] = useState<{ symbol: string; name?: string; trade_date: string; score: number }[]>([]);
   const [factorQ, setFactorQ] = useState("");
   const [selectedStrategy, setSelectedStrategy] = useState<number | undefined>();
@@ -961,6 +970,7 @@ export default function App() {
     if (!selectedStrategy) return message.warning("请选择策略");
     if (!btRange?.[0] || !btRange?.[1]) return message.warning("请选择回测起止日期");
     if (btRange[0].isAfter(btRange[1])) return message.warning("开始日期不能晚于结束日期");
+    if (!btBoards.length) return message.warning("请至少选择一个股票池板块");
     setLoading(true);
     setComputeJob(null);
     setProgressCollapsed(false);
@@ -969,6 +979,7 @@ export default function App() {
         strategy_id: selectedStrategy,
         start: btRange[0].format("YYYY-MM-DD"),
         end: btRange[1].format("YYYY-MM-DD"),
+        boards: btBoards,
       });
       message.info(data.message || `回测任务 #${data.job_id} 已启动`);
       if (data.job_id) await pollComputeJob(data.job_id, "backtest");
@@ -981,11 +992,19 @@ export default function App() {
 
   const runScreen = async () => {
     if (!selectedStrategy) return message.warning("请选择策略");
+    if (!btBoards.length) return message.warning("请至少选择一个股票池板块");
+    const st = strategies.find((s) => s.id === selectedStrategy);
+    const topk = Number(st?.config?.topk || 5);
     setLoading(true);
     setComputeJob(null);
     setProgressCollapsed(false);
     try {
-      const { data } = await api.post("/screen", { strategy_id: selectedStrategy, limit: 10 });
+      const { data } = await api.post("/screen", {
+        strategy_id: selectedStrategy,
+        // 与策略 TopK 一致，勿写死数量
+        limit: topk,
+        boards: btBoards,
+      });
       message.info(data.message || `选股任务 #${data.job_id} 已启动`);
       if (data.job_id) await pollComputeJob(data.job_id, "screen");
       else setLoading(false);
@@ -1871,7 +1890,7 @@ export default function App() {
                     </span>
                   )}
                 </h3>
-                <div className="toolbar">
+                <div className="toolbar" style={{ flexWrap: "wrap" }}>
                   <select
                     className="select"
                     value={selectedStrategy || ""}
@@ -1883,6 +1902,17 @@ export default function App() {
                       </option>
                     ))}
                   </select>
+                  <Select
+                    mode="multiple"
+                    allowClear={false}
+                    className="bt-boards"
+                    style={{ minWidth: 280 }}
+                    placeholder="股票池板块"
+                    value={btBoards}
+                    onChange={(vals) => setBtBoards(vals)}
+                    options={UNIVERSE_BOARDS.map((b) => ({ value: b.key, label: b.label }))}
+                    maxTagCount="responsive"
+                  />
                   <DatePicker.RangePicker
                     className="bt-range"
                     value={btRange}
@@ -1902,6 +1932,7 @@ export default function App() {
                   </button>
                 </div>
                 <div className="muted2" style={{ fontSize: 12, marginTop: 0, marginBottom: 8 }}>
+                  股票池默认主板+创业板+科创板；面板过大时可去掉部分板块或缩短区间。
                   可选回测起点：{btSelectableMin.format("YYYY-MM-DD")}
                   {stats?.date_max ? `  · 数据覆盖 ${String(stats.date_min || "—").slice(0, 10)} ~ ${String(stats.date_max).slice(0, 10)}` : ""}
                   {syncJob?.status === "running" ? "  · 长历史补齐中，早期标的会逐步完整" : ""}
@@ -2106,7 +2137,7 @@ export default function App() {
                 <span className="ac" />
                 策略选股
               </h3>
-              <div className="toolbar">
+              <div className="toolbar" style={{ flexWrap: "wrap" }}>
                 <select
                   className="select"
                   value={selectedStrategy || ""}
@@ -2118,6 +2149,16 @@ export default function App() {
                     </option>
                   ))}
                 </select>
+                <Select
+                  mode="multiple"
+                  allowClear={false}
+                  style={{ minWidth: 280 }}
+                  placeholder="股票池板块"
+                  value={btBoards}
+                  onChange={(vals) => setBtBoards(vals)}
+                  options={UNIVERSE_BOARDS.map((b) => ({ value: b.key, label: b.label }))}
+                  maxTagCount="responsive"
+                />
                 <button className="btn" disabled={loading} onClick={runScreen}>
                   {loading && taskKind === "screen" ? "选股中…" : "执行选股"}
                 </button>
