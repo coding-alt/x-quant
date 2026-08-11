@@ -1,4 +1,4 @@
-"""统一日志：控制台 + 文件，便于排查回测/同步崩溃。"""
+"""统一日志：控制台 + 文件，东八区时间，便于排查回测/同步崩溃。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 
 from .config import DATA_DIR
+from .timeutil import asctime_cn
 
 _LOG_READY = False
 
@@ -22,6 +23,7 @@ def setup_logging(level: int = logging.INFO) -> None:
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    fmt.converter = asctime_cn  # type: ignore[method-assign]
 
     # 避免重复 handler
     if not any(isinstance(h, logging.StreamHandler) and not isinstance(h, RotatingFileHandler) for h in root.handlers):
@@ -36,4 +38,4 @@ def setup_logging(level: int = logging.INFO) -> None:
         root.addHandler(fh)
 
     logging.getLogger("uvicorn.access").setLevel(logging.INFO)
-    logging.getLogger(__name__).info("logging ready → %s", log_path)
+    logging.getLogger(__name__).info("logging ready → %s (Asia/Shanghai)", log_path)

@@ -41,6 +41,15 @@ export type SyncJob = {
     stocks?: number;
     indices?: number;
     error?: string;
+    percent?: number;
+    message?: string;
+    logs?: string[];
+    last_symbol?: string;
+    last_name?: string;
+    skipped?: number;
+    incremental?: number;
+    full?: number;
+    fails?: { symbol?: string; error?: string }[];
   };
   created_at?: string;
   finished_at?: string | null;

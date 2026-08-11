@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from datetime import datetime
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
 from ..db import SessionLocal
 from ..models import ComputeJob, StrategyDef
+from ..timeutil import clock_cn, now_cn
 from . import backtest_engine
 from . import runtime_guard
 
@@ -81,8 +81,7 @@ def _set_progress(job_id: int, percent: int, stage: str, message: str, log: str 
         logs = list(prog.get("logs") or [])
         line = log or message
         if line and line != (logs[-1].split("] ", 1)[-1] if logs else None):
-            ts = datetime.utcnow().strftime("%H:%M:%S")
-            logs.append(f"[{ts}] {line}")
+            logs.append(f"[{clock_cn()}] {line}")
             logs = logs[-40:]
         prog.update(
             {
@@ -136,7 +135,7 @@ def start_backtest(
         if blocked:
             job.status = "failed"
             job.error = blocked
-            job.finished_at = datetime.utcnow()
+            job.finished_at = now_cn()
             db.add(job)
             db.commit()
             # 若仅是「已有回测」，返回运行中任务信息更友好
@@ -195,7 +194,7 @@ def start_screen(
         if blocked:
             job.status = "failed"
             job.error = blocked
-            job.finished_at = datetime.utcnow()
+            job.finished_at = now_cn()
             db.add(job)
             db.commit()
             snap = runtime_guard.active_snapshot()
@@ -266,14 +265,14 @@ def _run_backtest_job(job_id: int, strategy_id: int, params: dict) -> None:
             status=status,
             result_json=json.dumps(result, ensure_ascii=False),
             error=run.error or "",
-            finished_at=datetime.utcnow(),
+            finished_at=now_cn(),
         )
         logger.info("backtest job %s %s run_id=%s", job_id, status, run.id)
     except MemoryError:
         logger.exception("backtest job %s OOM", job_id)
         msg = "内存不足：请缩小回测区间或减少因子数量；日志见 data/xquant.log"
         _set_progress(job_id, 100, "failed", msg)
-        _update_job(job_id, status="failed", error=msg, finished_at=datetime.utcnow())
+        _update_job(job_id, status="failed", error=msg, finished_at=now_cn())
     except Exception as e:
         logger.exception("backtest job %s failed", job_id)
         tb = traceback.format_exc(limit=8)
@@ -283,7 +282,7 @@ def _run_backtest_job(job_id: int, strategy_id: int, params: dict) -> None:
             job_id,
             status="failed",
             error=f"{msg}\n{tb}",
-            finished_at=datetime.utcnow(),
+            finished_at=now_cn(),
         )
     finally:
         db.close()
@@ -315,7 +314,7 @@ def _run_screen_job(job_id: int, strategy_id: int, params: dict) -> None:
             job_id,
             status="done",
             result_json=json.dumps(result, ensure_ascii=False),
-            finished_at=datetime.utcnow(),
+            finished_at=now_cn(),
         )
     except Exception as e:
         logger.exception("screen job %s failed", job_id)
@@ -324,7 +323,7 @@ def _run_screen_job(job_id: int, strategy_id: int, params: dict) -> None:
             job_id,
             status="failed",
             error=str(e),
-            finished_at=datetime.utcnow(),
+            finished_at=now_cn(),
         )
     finally:
         db.close()

@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import timedelta
 
 import numpy as np
 import pandas as pd
@@ -15,7 +15,8 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..db import SessionLocal
-from ..models import DailyBar, Instrument, SyncJob
+from ..models import ComputeJob, DailyBar, Instrument, SyncJob
+from ..timeutil import clock_cn, now_cn, today_cn
 from . import ak_client
 from . import runtime_guard
 from .indices import MAJOR_INDICES, is_index_symbol
@@ -60,18 +61,70 @@ def _sync_start_date() -> str:
     """有效同步起点：默认 2010-01-01；若配置了 lookback 则取更早者。"""
     start = (settings.sync_start_date or "2010-01-01")[:10]
     if settings.sync_lookback_days and settings.sync_lookback_days > 0:
-        from datetime import datetime, timedelta
-
-        by_lb = (datetime.now() - timedelta(days=int(settings.sync_lookback_days * 1.6))).strftime("%Y-%m-%d")
+        by_lb = (now_cn() - timedelta(days=int(settings.sync_lookback_days * 1.6))).strftime("%Y-%m-%d")
         return min(start, by_lb)
     return start
 
 
-def fetch_bars_failover(symbol: str, lookback_days: int | None = None) -> pd.DataFrame:
-    if lookback_days and lookback_days > 0:
-        from datetime import datetime, timedelta
+def reconcile_orphan_jobs() -> int:
+    """进程重启后，将库内仍为 running 的同步/计算任务标记失败（线程已不存在）。"""
+    db = SessionLocal()
+    n = 0
+    try:
+        msg = "服务重启，任务已中断"
+        for job in db.scalars(select(SyncJob).where(SyncJob.status == "running")).all():
+            detail = {}
+            try:
+                detail = json.loads(job.detail_json or "{}")
+            except Exception:
+                detail = {}
+            detail["error"] = msg
+            detail["message"] = msg
+            job.status = "failed"
+            job.detail_json = json.dumps(detail, ensure_ascii=False)
+            job.finished_at = now_cn()
+            n += 1
+        for job in db.scalars(select(ComputeJob).where(ComputeJob.status == "running")).all():
+            job.status = "failed"
+            job.error = msg
+            job.finished_at = now_cn()
+            n += 1
+        if n:
+            db.commit()
+            logger.info("reconciled %s orphan running job(s)", n)
+    except Exception:
+        db.rollback()
+        logger.exception("reconcile orphan jobs failed")
+    finally:
+        db.close()
+    return n
 
-        start = (datetime.now() - timedelta(days=int(lookback_days * 1.6))).strftime("%Y-%m-%d")
+
+# 增量同步时往前回溯的日历日，用于覆盖晚到修正 / 复权微调
+_SYNC_OVERLAP_DAYS = 5
+
+
+def _load_symbol_last_dates(db: Session) -> dict[str, str]:
+    """批量读取各标的库内最新交易日，供增量同步。"""
+    rows = db.execute(text("SELECT symbol, max(trade_date) FROM daily_bars GROUP BY symbol")).all()
+    out: dict[str, str] = {}
+    for sym, d in rows:
+        if sym is None or d is None:
+            continue
+        out[str(sym)] = str(d)[:10]
+    return out
+
+
+def fetch_bars_failover(
+    symbol: str,
+    lookback_days: int | None = None,
+    *,
+    start_date: str | None = None,
+) -> pd.DataFrame:
+    if start_date:
+        start = start_date[:10]
+    elif lookback_days and lookback_days > 0:
+        start = (now_cn() - timedelta(days=int(lookback_days * 1.6))).strftime("%Y-%m-%d")
     else:
         start = _sync_start_date()
 
@@ -97,8 +150,8 @@ def upsert_bars(db: Session, df: pd.DataFrame) -> int:
     if df is None or df.empty:
         return 0
     symbol = str(df["symbol"].iloc[0])
-    dmin = str(df["trade_date"].min())
-    dmax = str(df["trade_date"].max())
+    dmin = str(df["trade_date"].min())[:10]
+    dmax = str(df["trade_date"].max())[:10]
     # 按区间删除，避免长历史 IN 列表触发 SQLite 变量上限
     db.execute(
         delete(DailyBar).where(
@@ -110,7 +163,7 @@ def upsert_bars(db: Session, df: pd.DataFrame) -> int:
     rows = [
         DailyBar(
             symbol=r.symbol,
-            trade_date=r.trade_date,
+            trade_date=str(r.trade_date)[:10],
             open=float(r.open),
             high=float(r.high),
             low=float(r.low),
@@ -156,7 +209,7 @@ def ensure_instrument(
             inst.name = name
         if kind:
             inst.kind = kind
-        inst.updated_at = datetime.utcnow()
+        inst.updated_at = now_cn()
 
 
 def _append_major_indices(
@@ -225,25 +278,84 @@ def resolve_universe(
     return codes, names, markets
 
 
-def _sync_one(symbol: str, name: str, market: str) -> dict:
+def _sync_one(symbol: str, name: str, market: str, last_date: str | None = None) -> dict:
+    """同步单标的：库内已有则从最新日往前重叠若干天增量拉取；无历史则全量。"""
     db = SessionLocal()
     kind = "index" if is_index_symbol(symbol) else "stock"
     try:
-        df = fetch_bars_failover(symbol)
+        if last_date is None:
+            last_date = db.scalar(select(func.max(DailyBar.trade_date)).where(DailyBar.symbol == symbol))
+            last_date = str(last_date)[:10] if last_date else None
+
+        # 库内已覆盖到今天：无需再请求行情源
+        if last_date and last_date >= today_cn():
+            ensure_instrument(db, symbol, name=name, market=market, kind=kind)
+            db.commit()
+            return {
+                "symbol": symbol,
+                "rows": 0,
+                "ok": True,
+                "mode": "incremental",
+                "skipped": True,
+                "last_date": last_date,
+                "message": f"已是最新（{last_date}）",
+            }
+
+        if last_date:
+            start = (pd.Timestamp(last_date) - pd.Timedelta(days=_SYNC_OVERLAP_DAYS)).strftime("%Y-%m-%d")
+            mode = "incremental"
+        else:
+            start = _sync_start_date()
+            mode = "full"
+
+        df = fetch_bars_failover(symbol, start_date=start)
+        if df is None or df.empty:
+            ensure_instrument(db, symbol, name=name, market=market, kind=kind)
+            db.commit()
+            return {
+                "symbol": symbol,
+                "rows": 0,
+                "ok": True,
+                "mode": mode,
+                "skipped": True,
+                "last_date": last_date,
+                "message": "无新数据",
+            }
+
+        # 增量且拉回的最新日仍不超过库内最新：视为已是最新（仅重叠区）
+        fetched_max = str(df["trade_date"].max())[:10]
+        if last_date and fetched_max <= last_date:
+            ensure_instrument(db, symbol, name=name, market=market, kind=kind)
+            db.commit()
+            return {
+                "symbol": symbol,
+                "rows": 0,
+                "ok": True,
+                "mode": mode,
+                "skipped": True,
+                "last_date": last_date,
+                "source": str(df["source"].iloc[0]) if "source" in df.columns else "",
+                "message": f"已是最新（{last_date}）",
+            }
+
         n = upsert_bars(db, df)
         ensure_instrument(db, symbol, name=name, market=market, kind=kind)
         db.commit()
         return {
             "symbol": symbol,
             "rows": n,
-            "source": str(df["source"].iloc[0]) if n else "",
+            "source": str(df["source"].iloc[0]) if n and "source" in df.columns else "",
             "kind": kind,
             "ok": True,
+            "mode": mode,
+            "skipped": False,
+            "last_date": last_date,
+            "new_max": fetched_max,
         }
     except Exception as e:
         db.rollback()
         logger.exception("sync %s", symbol)
-        return {"symbol": symbol, "error": str(e), "ok": False}
+        return {"symbol": symbol, "error": str(e), "ok": False, "mode": "incremental" if last_date else "full"}
     finally:
         db.close()
 
@@ -268,75 +380,140 @@ def _run_sync_job(job_id: int, symbols: list[str], names: dict[str, str], market
     ok_n = 0
     fail_n = 0
     rows_n = 0
+    skip_n = 0
+    incr_n = 0
+    full_n = 0
     fails: list[dict] = []
     done = 0
+    logs: list[str] = []
 
-    detail = {
-        "total": total,
-        "done": 0,
-        "ok": 0,
-        "fail": 0,
-        "rows": 0,
-        "fails": [],
-        "mode": "all_a" if total > 100 else "custom",
-    }
-    _update_job(job_id, detail_json=json.dumps(detail, ensure_ascii=False))
+    def _log(line: str) -> None:
+        logs.append(f"[{clock_cn()}] {line}")
+        del logs[:-40]
 
-    try:
-        with ThreadPoolExecutor(max_workers=max(1, settings.sync_workers)) as pool:
-            futs = {
-                pool.submit(_sync_one, s, names.get(s, ""), markets.get(s, "")): s for s in symbols
-            }
-            for fut in as_completed(futs):
-                result = fut.result()
-                done += 1
-                if result.get("ok"):
-                    ok_n += 1
-                    rows_n += int(result.get("rows") or 0)
-                else:
-                    fail_n += 1
-                    if len(fails) < 100:
-                        fails.append({"symbol": result.get("symbol"), "error": result.get("error")})
-
-                if done % settings.sync_progress_every == 0 or done == total:
-                    detail = {
-                        "total": total,
-                        "done": done,
-                        "ok": ok_n,
-                        "fail": fail_n,
-                        "rows": rows_n,
-                        "fails": fails,
-                        "mode": "all_a" if total > 100 else "custom",
-                    }
-                    _update_job(job_id, detail_json=json.dumps(detail, ensure_ascii=False))
-                    # 同步中刷新可用日期，便于回测区间立刻选到更早起点
-                    if done % max(settings.sync_progress_every * 5, 100) == 0 or done == total:
-                        invalidate_date_range_cache()
-
-        status = "done" if fail_n == 0 else ("partial" if ok_n else "failed")
-        detail = {
+    def _detail(**extra) -> dict:
+        pct = int(100 * done / max(total, 1)) if total else 0
+        out = {
             "total": total,
             "done": done,
             "ok": ok_n,
             "fail": fail_n,
             "rows": rows_n,
+            "skipped": skip_n,
+            "incremental": incr_n,
+            "full": full_n,
             "fails": fails,
             "mode": "all_a" if total > 100 else "custom",
+            "percent": pct,
+            "message": (
+                f"已处理 {done}/{total} · 增量 {incr_n} · 全量 {full_n} · 跳过 {skip_n} · "
+                f"失败 {fail_n} · 写入 {rows_n:,} 条"
+                if done
+                else f"任务已启动，共 {total} 只标的（增量优先）"
+            ),
+            "logs": list(logs),
         }
+        out.update(extra)
+        return out
+
+    db0 = SessionLocal()
+    try:
+        last_dates = _load_symbol_last_dates(db0)
+    finally:
+        db0.close()
+    known = sum(1 for s in symbols if s in last_dates)
+    _log(
+        f"开始同步，共 {total} 只（已有历史 {known}，将增量；其余全量；并行 {max(1, settings.sync_workers)}）"
+    )
+    _update_job(job_id, detail_json=json.dumps(_detail(), ensure_ascii=False))
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, settings.sync_workers)) as pool:
+            futs = {
+                pool.submit(
+                    _sync_one,
+                    s,
+                    names.get(s, ""),
+                    markets.get(s, ""),
+                    last_dates.get(s),
+                ): s
+                for s in symbols
+            }
+            for fut in as_completed(futs):
+                result = fut.result()
+                done += 1
+                sym = str(result.get("symbol") or futs.get(fut) or "")
+                name = (names.get(sym) or "").replace(" ", "") or sym
+                if result.get("ok"):
+                    ok_n += 1
+                    rows_n += int(result.get("rows") or 0)
+                    mode = result.get("mode") or ""
+                    if result.get("skipped"):
+                        skip_n += 1
+                        _log(f"· {sym} {name} · {result.get('message') or '已是最新'}")
+                    elif mode == "full":
+                        full_n += 1
+                        src = result.get("source") or ""
+                        _log(
+                            f"★ {sym} {name} · 全量 +{int(result.get('rows') or 0)} 行"
+                            + (f" · {src}" if src else "")
+                        )
+                    else:
+                        incr_n += 1
+                        src = result.get("source") or ""
+                        _log(
+                            f"✓ {sym} {name} · 增量 +{int(result.get('rows') or 0)} 行"
+                            + (f" · {src}" if src else "")
+                            + (f" · →{result.get('new_max')}" if result.get("new_max") else "")
+                        )
+                else:
+                    fail_n += 1
+                    err = str(result.get("error") or "失败")[:80]
+                    if len(fails) < 100:
+                        fails.append({"symbol": sym, "error": err})
+                    _log(f"✗ {sym} {name} · {err}")
+
+                every = max(1, int(settings.sync_progress_every))
+                should_write = (
+                    done <= 30
+                    or done == total
+                    or done % every == 0
+                    or not result.get("ok")
+                )
+                if should_write:
+                    _update_job(
+                        job_id,
+                        detail_json=json.dumps(
+                            _detail(last_symbol=sym, last_name=name),
+                            ensure_ascii=False,
+                        ),
+                    )
+                    if done % max(every * 5, 100) == 0 or done == total:
+                        invalidate_date_range_cache()
+
+        status = "done" if fail_n == 0 else ("partial" if ok_n else "failed")
+        _log(
+            f"结束 · 成功 {ok_n}/{total} · 增量 {incr_n} · 全量 {full_n} · "
+            f"跳过 {skip_n} · 失败 {fail_n} · 写入 {rows_n:,} 条"
+        )
         _update_job(
             job_id,
             status=status,
-            detail_json=json.dumps(detail, ensure_ascii=False),
-            finished_at=datetime.utcnow(),
+            detail_json=json.dumps(_detail(percent=100), ensure_ascii=False),
+            finished_at=now_cn(),
         )
         invalidate_stats_cache()
     except Exception as e:
         logger.exception("sync job %s crashed", job_id)
+        _log(f"任务异常：{e}")
         _update_job(
             job_id,
             status="failed",
-            detail_json=json.dumps({"error": str(e), "total": total, "done": done}, ensure_ascii=False),
-            finished_at=datetime.utcnow(),
+            detail_json=json.dumps(
+                {**_detail(), "error": str(e), "percent": int(100 * done / max(total, 1))},
+                ensure_ascii=False,
+            ),
+            finished_at=now_cn(),
         )
     finally:
         runtime_guard.release("sync", job_id)

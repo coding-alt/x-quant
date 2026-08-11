@@ -130,6 +130,7 @@ export default function App() {
   const [factorQ, setFactorQ] = useState("");
   const [selectedStrategy, setSelectedStrategy] = useState<number | undefined>();
   const [syncJob, setSyncJob] = useState<SyncJob | null>(null);
+  const [syncProgressCollapsed, setSyncProgressCollapsed] = useState(false);
   const [computeJob, setComputeJob] = useState<ComputeJob | null>(null);
   const [taskKind, setTaskKind] = useState<"backtest" | "screen" | null>(null);
   const [progressCollapsed, setProgressCollapsed] = useState(false);
@@ -694,12 +695,13 @@ export default function App() {
       const { data } = await api.get<SyncJob>(`/data/jobs/${jobId}`);
       setSyncJob(data);
       if (data.status === "running") {
-        setTimeout(tick, 2000);
+        // 同步进度约 1s 刷新，前端体感更连续
+        setTimeout(tick, 1000);
         return;
       }
       setLoading(false);
       const d = data.detail || {};
-      if (data.status === "done") message.success(`同步完成：${d.ok || 0}/${d.total || 0}`);
+      if (data.status === "done") message.success(`同步完成：${d.ok || 0}/${d.total || 0} · ${fmtInt(d.rows)} 条`);
       else if (data.status === "partial") message.warning(`部分完成：成功 ${d.ok || 0}，失败 ${d.fail || 0}`);
       else message.error(d.error || "同步失败");
       await refresh();
@@ -709,11 +711,35 @@ export default function App() {
 
   const syncData = async () => {
     setLoading(true);
+    setSyncProgressCollapsed(false);
     try {
-      const { data } = await api.post("/data/sync", {});
+      const { data } = await api.post<{
+        job_id: number;
+        message?: string;
+        total?: number;
+        stocks?: number;
+        indices?: number;
+      }>("/data/sync", {});
       message.info(data.message || `已启动同步 #${data.job_id}`);
-      if (data.job_id) await pollSyncJob(data.job_id);
-      else setLoading(false);
+      if (data.job_id) {
+        setSyncJob({
+          id: data.job_id,
+          status: "running",
+          detail: {
+            total: data.total,
+            done: 0,
+            ok: 0,
+            fail: 0,
+            rows: 0,
+            percent: 0,
+            message: data.message || "同步任务已启动…",
+            logs: [],
+            stocks: data.stocks,
+            indices: data.indices,
+          },
+        });
+        await pollSyncJob(data.job_id);
+      } else setLoading(false);
     } catch (e: any) {
       setLoading(false);
       message.error(e?.response?.data?.detail || String(e));
@@ -722,11 +748,35 @@ export default function App() {
 
   const syncIndices = async () => {
     setLoading(true);
+    setSyncProgressCollapsed(false);
     try {
-      const { data } = await api.post("/data/sync-indices", {});
+      const { data } = await api.post<{
+        job_id: number;
+        message?: string;
+        total?: number;
+        stocks?: number;
+        indices?: number;
+      }>("/data/sync-indices", {});
       message.info(data.message || `已启动指数同步 #${data.job_id}`);
-      if (data.job_id) await pollSyncJob(data.job_id);
-      else setLoading(false);
+      if (data.job_id) {
+        setSyncJob({
+          id: data.job_id,
+          status: "running",
+          detail: {
+            total: data.total,
+            done: 0,
+            ok: 0,
+            fail: 0,
+            rows: 0,
+            percent: 0,
+            message: data.message || "指数同步已启动…",
+            logs: [],
+            stocks: data.stocks,
+            indices: data.indices,
+          },
+        });
+        await pollSyncJob(data.job_id);
+      } else setLoading(false);
     } catch (e: any) {
       setLoading(false);
       message.error(e?.response?.data?.detail || String(e));
@@ -1055,6 +1105,87 @@ export default function App() {
     );
   };
 
+  const SyncProgressBox = () => {
+    if (!syncJob) return null;
+    if (page !== "data" && page !== "overview") return null;
+    const d = syncJob.detail || {};
+    const total = Number(d.total || 0);
+    const done = Number(d.done || 0);
+    const percent =
+      d.percent != null
+        ? Number(d.percent)
+        : total > 0
+          ? Math.min(100, Math.round((100 * done) / total))
+          : syncJob.status === "done" || syncJob.status === "partial"
+            ? 100
+            : 0;
+    const running = syncJob.status === "running";
+    const title = running ? "数据同步进度" : "最近同步";
+    return (
+      <div className={`progress-panel sync-progress ${syncProgressCollapsed ? "collapsed" : ""}`}>
+        <button
+          type="button"
+          className="ph progress-toggle"
+          onClick={() => setSyncProgressCollapsed((v) => !v)}
+          title={syncProgressCollapsed ? "展开进度" : "收起进度"}
+        >
+          <span>
+            {title} · 任务 #{syncJob.id}
+            <span className="stage"> · {syncJob.status}</span>
+            {syncProgressCollapsed ? (
+              <span className="muted2">
+                {" "}
+                · {percent}% · {d.message || `${done}/${total || "?"}`}
+              </span>
+            ) : null}
+          </span>
+          <span className="ph-right">
+            <strong>{percent}%</strong>
+            <span className="collapse-hint">{syncProgressCollapsed ? "展开" : "收起"}</span>
+          </span>
+        </button>
+        {!syncProgressCollapsed && (
+          <>
+            <div className="progress-track">
+              <i style={{ width: `${percent}%` }} />
+            </div>
+            <div className="progress-msg">
+              {d.message || (running ? "同步进行中…" : "—")}
+              {d.last_symbol ? (
+                <span className="muted2">
+                  {" "}
+                  · 最近 {d.last_symbol}
+                  {d.last_name ? ` ${d.last_name}` : ""}
+                </span>
+              ) : null}
+            </div>
+            <div className="sync-progress-kpis">
+              <span>
+                进度 <b className="mono">{fmtInt(done)}</b> / {fmtInt(total) || "—"}
+              </span>
+              <span>
+                增量 <b className="mono">{fmtInt(d.incremental)}</b>
+              </span>
+              <span>
+                全量 <b className="mono">{fmtInt(d.full)}</b>
+              </span>
+              <span>
+                跳过 <b className="mono">{fmtInt(d.skipped)}</b>
+              </span>
+              <span>
+                失败 <b className="mono">{fmtInt(d.fail)}</b>
+              </span>
+              <span>
+                K线 <b className="mono">{fmtInt(d.rows)}</b>
+              </span>
+            </div>
+            {!!d.logs?.length && <div className="progress-logs">{d.logs.slice(-14).join("\n")}</div>}
+          </>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="layout">
       <aside className="sidebar">
@@ -1219,25 +1350,25 @@ export default function App() {
                   全市场同步
                 </h3>
                 <p className="muted2" style={{ marginTop: 0 }}>
-                  默认同步全部 A 股，并附带主要宽基指数（上证/深成/沪深300 等），便于与基准对比。
+                  默认同步全部 A 股及主要指数。已有历史的标的只拉最新增量（重叠约 5
+                  天做校正）；库中没有的才会全量补齐。
                 </p>
                 <div className="toolbar">
-                  <button className="btn" disabled={loading} onClick={syncData}>
-                    {loading ? "同步中…" : "开始全市场同步"}
+                  <button className="btn" disabled={loading && syncJob?.status === "running"} onClick={syncData}>
+                    {syncJob?.status === "running" ? "同步中…" : "开始全市场同步"}
                   </button>
-                  <button className="btn ghost" disabled={loading} onClick={syncIndices}>
+                  <button
+                    className="btn ghost"
+                    disabled={loading && syncJob?.status === "running"}
+                    onClick={syncIndices}
+                  >
                     仅同步主要指数
                   </button>
                   <button className="btn ghost" onClick={() => refresh()}>
                     刷新列表
                   </button>
-                  {syncJob && (
-                    <span className="muted2">
-                      任务 #{syncJob.id} · {syncJob.status} · {syncJob.detail?.done || 0}/
-                      {syncJob.detail?.total || "?"} · 成功 {syncJob.detail?.ok || 0}
-                    </span>
-                  )}
                 </div>
+                <SyncProgressBox />
                 <div className="toolbar">
                   <input
                     className="input"

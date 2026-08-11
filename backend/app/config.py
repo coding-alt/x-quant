@@ -21,7 +21,8 @@ class Settings(BaseSettings):
     sync_lookback_days: int = 0
     # 同步并行度：过高会与回测叠峰 OOM，默认 2
     sync_workers: int = 2
-    sync_progress_every: int = 20
+    # 同步进度写库频率（只数）；前 30 只仍会每只刷新
+    sync_progress_every: int = 10
     # 回测硬上限（自然日跨度）；超出则钳制起点，防止一次拖入全历史
     backtest_max_calendar_days: int = 365 * 5
     # 未指定区间时默认回看年数

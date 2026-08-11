@@ -4,6 +4,7 @@ from sqlalchemy import DateTime, Float, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
+from .timeutil import now_cn
 
 
 class Instrument(Base):
@@ -13,7 +14,7 @@ class Instrument(Base):
     name: Mapped[str] = mapped_column(String(64), default="")
     market: Mapped[str] = mapped_column(String(8), default="SZ")
     kind: Mapped[str] = mapped_column(String(16), default="stock")  # stock / index
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now_cn)
 
 
 class DailyBar(Base):
@@ -41,7 +42,7 @@ class FactorDef(Base):
     category: Mapped[str] = mapped_column(String(32), default="custom")
     source: Mapped[str] = mapped_column(String(32), default="custom")  # qlib_alpha158 / qlib_alpha360 / custom
     description: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_cn)
 
 
 class StrategyDef(Base):
@@ -53,7 +54,7 @@ class StrategyDef(Base):
     config_json: Mapped[str] = mapped_column(Text, default="{}")
     code: Mapped[str] = mapped_column(Text, default="")
     description: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_cn)
 
 
 class BacktestRun(Base):
@@ -68,7 +69,7 @@ class BacktestRun(Base):
     holdings_json: Mapped[str] = mapped_column(Text, default="[]")
     trades_json: Mapped[str] = mapped_column(Text, default="[]")
     error: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_cn)
 
 
 class SyncJob(Base):
@@ -77,7 +78,7 @@ class SyncJob(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     status: Mapped[str] = mapped_column(String(16), default="pending")
     detail_json: Mapped[str] = mapped_column(Text, default="{}")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_cn)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
@@ -93,5 +94,5 @@ class ComputeJob(Base):
     progress_json: Mapped[str] = mapped_column(Text, default="{}")
     result_json: Mapped[str] = mapped_column(Text, default="{}")
     error: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_cn)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -50,7 +50,7 @@ export function QuoteKlineChart({ data, colors }: { data: QuotePoint[]; colors: 
   const layout = useMemo(() => {
     const w = Math.max(width, 1);
     const height = 360;
-    const pad = { l: 52, r: 12, t: 10, b: 22 };
+    const pad = { l: 52, r: 36, t: 10, b: 24 };
     const gap = 10;
     const volH = 78;
     const priceH = height - pad.t - pad.b - volH - gap;
@@ -225,15 +225,22 @@ export function QuoteKlineChart({ data, colors }: { data: QuotePoint[]; colors: 
             );
           })}
 
-          {layout.xLabelIdx.map((i) => {
+          {layout.xLabelIdx.map((i, li) => {
             const d = data[i];
             if (!d) return null;
+            const isFirst = li === 0;
+            const isLast = li === layout.xLabelIdx.length - 1;
+            const anchor = isFirst ? "start" : isLast ? "end" : "middle";
+            // 首尾略向内收，避免贴边裁切
+            let x = layout.xAt(i);
+            if (isFirst) x = Math.max(x, layout.pad.l);
+            if (isLast) x = Math.min(x, layout.w - 4);
             return (
               <text
                 key={`x-${d.date}-${i}`}
-                x={layout.xAt(i)}
+                x={x}
                 y={layout.height - 6}
-                textAnchor="middle"
+                textAnchor={anchor}
                 fill={colors.axis}
                 fontSize={11}
               >

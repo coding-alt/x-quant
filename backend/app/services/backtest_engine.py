@@ -321,6 +321,24 @@ def run_topk_backtest(
     rets = []
     turnovers = []
 
+    def _limit_up_pct(sym: str) -> float:
+        s = str(sym)
+        if s.startswith(("300", "301", "688")):
+            return 0.20
+        if s.startswith(("8", "4", "9")) and len(s) == 6 and s[0] in "489":
+            # 北交所等宽松；保守按 30%
+            if s.startswith(("43", "83", "87", "88", "92")):
+                return 0.30
+        return 0.10
+
+    # 每标的首个有效交易日（用于过滤次新；连板幻觉的主要来源）
+    first_pos: dict[str, int] = {}
+    for sym in prices.columns:
+        col = prices[sym]
+        valid = col.notna() & (col > 0)
+        if valid.any():
+            first_pos[sym] = int(np.argmax(valid.to_numpy()))
+
     def _close_trade(sym: str, sell_date, sell_price: float) -> None:
         pos = open_pos.pop(sym, None)
         if not pos:
@@ -341,6 +359,23 @@ def run_topk_backtest(
             }
         )
 
+    def _can_enter(sym: str, entry_i: int, signal_i: int) -> bool:
+        """过滤次新，并避免信号日已涨停导致次日无法买入。"""
+        fp = first_pos.get(sym)
+        if fp is None or entry_i - fp < 60:
+            return False
+        if sym not in prices.columns:
+            return False
+        px_sig = prices.iat[signal_i, prices.columns.get_loc(sym)]
+        px_prev = prices.iat[signal_i - 1, prices.columns.get_loc(sym)] if signal_i > 0 else np.nan
+        if not np.isfinite(px_sig) or not np.isfinite(px_prev) or px_prev <= 0:
+            return False
+        lim = _limit_up_pct(sym)
+        # 信号日接近涨停：次日大概率买不进
+        if px_sig / px_prev - 1.0 >= lim * 0.97:
+            return False
+        return True
+
     total_steps = max(len(dates) - 1, 1)
     for i, dt in enumerate(dates[:-1]):
         if i % max(total_steps // 20, 1) == 0:
@@ -358,7 +393,15 @@ def run_topk_backtest(
                 tmp = ranked.reset_index()
                 tmp.columns = ["symbol", "score"]
                 tmp = tmp.sort_values(["score", "symbol"], ascending=[False, True], kind="mergesort")
-                picks = tmp["symbol"].head(topk).tolist()
+                # 多取候选，过滤次新/涨停后再截断到 topk
+                cand = tmp["symbol"].tolist()
+                picks = []
+                entry_i = i + 1
+                for sym in cand:
+                    if len(picks) >= topk:
+                        break
+                    if _can_enter(sym, entry_i, i):
+                        picks.append(sym)
             w = pd.Series(np.float32(1.0 / max(len(picks), 1)), index=picks, dtype=np.float32)
             turnover = (
                 w.reindex(prev_weights.index.union(w.index)).fillna(0)
@@ -400,6 +443,13 @@ def run_topk_backtest(
             valid = px0.notna() & px1.notna() & (px0 > 0)
             if valid.any():
                 r = px1[valid] / px0[valid] - 1.0
+                # 涨跌停近似：单日收益裁剪，抑制连板复利幻觉
+                lim = pd.Series(
+                    [_limit_up_pct(s) for s in r.index],
+                    index=r.index,
+                    dtype=np.float64,
+                )
+                r = r.clip(lower=-lim - 0.012, upper=lim + 0.012)
                 day_ret = float((r * prev_weights[valid] / prev_weights[valid].sum()).sum()) - cost
             else:
                 day_ret = -cost
@@ -457,7 +507,7 @@ def run_topk_backtest(
                 **cfg,
                 "panel_symbols": panel_symbols,
                 "panel_bars": panel_bars,
-                "engine": "topk_v3_mem",
+                "engine": "topk_v4_limit",
             },
             ensure_ascii=False,
         ),

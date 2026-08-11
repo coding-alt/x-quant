@@ -8,7 +8,7 @@ from .api import data, factors, strategies
 from .config import settings
 from .db import Base, SessionLocal, engine, ensure_schema
 from .logging_setup import setup_logging
-from .services import backtest_engine, factor_service
+from .services import backtest_engine, data_hub, factor_service
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +18,7 @@ async def lifespan(_: FastAPI):
     setup_logging()
     Base.metadata.create_all(bind=engine)
     ensure_schema()
+    data_hub.reconcile_orphan_jobs()
     db = SessionLocal()
     try:
         factor_service.seed_qlib_factors(db)
