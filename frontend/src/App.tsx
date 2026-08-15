@@ -709,9 +709,27 @@ export default function App() {
     await tick();
   };
 
+  const syncBusy = syncJob?.status === "running";
+
   const syncData = async () => {
+    if (syncBusy) return;
     setLoading(true);
     setSyncProgressCollapsed(false);
+    // 立即反馈，避免等接口时按钮像「没点上」
+    setSyncJob({
+      id: 0,
+      status: "running",
+      detail: {
+        total: 0,
+        done: 0,
+        ok: 0,
+        fail: 0,
+        rows: 0,
+        percent: 0,
+        message: "正在启动同步…",
+        logs: ["正在请求服务器…"],
+      },
+    });
     try {
       const { data } = await api.post<{
         job_id: number;
@@ -733,7 +751,7 @@ export default function App() {
             rows: 0,
             percent: 0,
             message: data.message || "同步任务已启动…",
-            logs: [],
+            logs: [data.message || "同步任务已启动…"],
             stocks: data.stocks,
             indices: data.indices,
           },
@@ -742,13 +760,33 @@ export default function App() {
       } else setLoading(false);
     } catch (e: any) {
       setLoading(false);
+      setSyncJob((prev) =>
+        prev?.status === "running" && !prev.id
+          ? { ...prev, status: "failed", detail: { ...prev.detail, error: e?.response?.data?.detail || String(e), message: "启动失败" } }
+          : prev,
+      );
       message.error(e?.response?.data?.detail || String(e));
     }
   };
 
   const syncIndices = async () => {
+    if (syncBusy) return;
     setLoading(true);
     setSyncProgressCollapsed(false);
+    setSyncJob({
+      id: 0,
+      status: "running",
+      detail: {
+        total: 0,
+        done: 0,
+        ok: 0,
+        fail: 0,
+        rows: 0,
+        percent: 0,
+        message: "正在启动指数同步…",
+        logs: ["正在请求服务器…"],
+      },
+    });
     try {
       const { data } = await api.post<{
         job_id: number;
@@ -770,7 +808,7 @@ export default function App() {
             rows: 0,
             percent: 0,
             message: data.message || "指数同步已启动…",
-            logs: [],
+            logs: [data.message || "指数同步已启动…"],
             stocks: data.stocks,
             indices: data.indices,
           },
@@ -779,6 +817,11 @@ export default function App() {
       } else setLoading(false);
     } catch (e: any) {
       setLoading(false);
+      setSyncJob((prev) =>
+        prev?.status === "running" && !prev.id
+          ? { ...prev, status: "failed", detail: { ...prev.detail, error: e?.response?.data?.detail || String(e), message: "启动失败" } }
+          : prev,
+      );
       message.error(e?.response?.data?.detail || String(e));
     }
   };
@@ -1130,7 +1173,8 @@ export default function App() {
           title={syncProgressCollapsed ? "展开进度" : "收起进度"}
         >
           <span>
-            {title} · 任务 #{syncJob.id}
+            {title}
+            {syncJob.id ? ` · 任务 #${syncJob.id}` : " · 启动中"}
             <span className="stage"> · {syncJob.status}</span>
             {syncProgressCollapsed ? (
               <span className="muted2">
@@ -1238,8 +1282,8 @@ export default function App() {
           <button className="icon-btn" title="刷新" onClick={() => refresh()}>
             ⟳
           </button>
-          <button className="icon-btn" title="全 A 同步" onClick={syncData} disabled={loading}>
-            ⇩
+          <button className="icon-btn" title="全 A 同步" onClick={() => void syncData()} disabled={syncBusy || loading}>
+            {syncBusy ? "…" : "⇩"}
           </button>
         </header>
 
@@ -1354,15 +1398,11 @@ export default function App() {
                   天做校正）；库中没有的才会全量补齐。
                 </p>
                 <div className="toolbar">
-                  <button className="btn" disabled={loading && syncJob?.status === "running"} onClick={syncData}>
-                    {syncJob?.status === "running" ? "同步中…" : "开始全市场同步"}
+                  <button className="btn" disabled={syncBusy} onClick={() => void syncData()}>
+                    {syncBusy ? "同步中…" : "开始全市场同步"}
                   </button>
-                  <button
-                    className="btn ghost"
-                    disabled={loading && syncJob?.status === "running"}
-                    onClick={syncIndices}
-                  >
-                    仅同步主要指数
+                  <button className="btn ghost" disabled={syncBusy} onClick={() => void syncIndices()}>
+                    {syncBusy ? "同步中…" : "仅同步主要指数"}
                   </button>
                   <button className="btn ghost" onClick={() => refresh()}>
                     刷新列表

@@ -522,13 +522,94 @@ def _run_sync_job(job_id: int, symbols: list[str], names: dict[str, str], market
                 _active_job_id = None
 
 
+def _fail_sync_job(job_id: int, error: str) -> None:
+    global _active_job_id
+    detail = {
+        "total": 0,
+        "done": 0,
+        "ok": 0,
+        "fail": 0,
+        "rows": 0,
+        "percent": 0,
+        "error": error,
+        "message": error,
+        "logs": [f"[{clock_cn()}] {error}"],
+    }
+    _update_job(
+        job_id,
+        status="failed",
+        detail_json=json.dumps(detail, ensure_ascii=False),
+        finished_at=now_cn(),
+    )
+    runtime_guard.release("sync", job_id)
+    with _sync_lock:
+        if _active_job_id == job_id:
+            _active_job_id = None
+
+
+def _boot_and_run_sync(
+    job_id: int,
+    symbols: list[str] | None,
+    *,
+    include_indices: bool,
+) -> None:
+    """后台：先解析股票池（可能较慢），再执行增量/全量同步。"""
+    try:
+        _update_job(
+            job_id,
+            detail_json=json.dumps(
+                {
+                    "total": 0,
+                    "done": 0,
+                    "ok": 0,
+                    "fail": 0,
+                    "rows": 0,
+                    "percent": 0,
+                    "message": "正在获取股票列表…",
+                    "logs": [f"[{clock_cn()}] 正在获取 A 股列表（通达信/akshare）…"],
+                },
+                ensure_ascii=False,
+            ),
+        )
+        codes, names, markets = resolve_universe(symbols, include_indices=include_indices)
+        if not codes:
+            _fail_sync_job(job_id, "未能获取 A 股列表，请检查网络或稍后重试")
+            return
+        n_idx = sum(1 for s in codes if is_index_symbol(s))
+        n_stk = len(codes) - n_idx
+        _update_job(
+            job_id,
+            detail_json=json.dumps(
+                {
+                    "total": len(codes),
+                    "done": 0,
+                    "ok": 0,
+                    "fail": 0,
+                    "rows": 0,
+                    "stocks": n_stk,
+                    "indices": n_idx,
+                    "percent": 0,
+                    "message": f"列表就绪：{n_stk} 只股票 + {n_idx} 个指数，开始同步…",
+                    "logs": [
+                        f"[{clock_cn()}] 列表就绪：{n_stk} 只股票 + {n_idx} 个指数，开始同步…"
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+        _run_sync_job(job_id, codes, names, markets)
+    except Exception as e:
+        logger.exception("sync boot failed job=%s", job_id)
+        _fail_sync_job(job_id, str(e))
+
+
 def start_sync(
     db: Session,
     symbols: list[str] | None = None,
     *,
     include_indices: bool = True,
 ) -> dict:
-    """启动同步任务（默认全 A + 主要指数），立即返回 job_id。"""
+    """启动同步任务（默认全 A + 主要指数），立即返回 job_id（股票列表在后台解析）。"""
     global _active_job_id
     with _sync_lock:
         if _active_job_id is not None:
@@ -541,23 +622,20 @@ def start_sync(
                     "detail": json.loads(job.detail_json or "{}"),
                 }
 
-        codes, names, markets = resolve_universe(symbols, include_indices=include_indices)
-        if not codes:
-            raise ValueError("未能获取 A 股列表，请检查网络或稍后重试")
-
-        n_idx = sum(1 for s in codes if is_index_symbol(s))
-        n_stk = len(codes) - n_idx
+        boot_msg = "任务已受理，正在获取股票列表…"
         job = SyncJob(
             status="running",
             detail_json=json.dumps(
                 {
-                    "total": len(codes),
+                    "total": 0,
                     "done": 0,
                     "ok": 0,
                     "fail": 0,
                     "rows": 0,
-                    "stocks": n_stk,
-                    "indices": n_idx,
+                    "percent": 0,
+                    "message": boot_msg,
+                    "logs": [f"[{clock_cn()}] {boot_msg}"],
+                    "phase": "resolving_universe",
                 },
                 ensure_ascii=False,
             ),
@@ -568,30 +646,29 @@ def start_sync(
         blocked = runtime_guard.try_acquire("sync", job.id)
         if blocked:
             job.status = "failed"
-            job.detail_json = json.dumps({"error": blocked}, ensure_ascii=False)
+            job.detail_json = json.dumps({"error": blocked, "message": blocked}, ensure_ascii=False)
+            job.finished_at = now_cn()
             db.add(job)
             db.commit()
             raise ValueError(blocked)
         _active_job_id = job.id
+        job_id = job.id
 
     thread = threading.Thread(
-        target=_run_sync_job,
-        args=(job.id, codes, names, markets),
+        target=_boot_and_run_sync,
+        args=(job_id, list(symbols) if symbols else None),
+        kwargs={"include_indices": include_indices},
         daemon=True,
-        name=f"sync-job-{job.id}",
+        name=f"sync-job-{job_id}",
     )
     thread.start()
-    if symbols is None:
-        msg = f"已启动全市场同步：{n_stk} 只股票 + {n_idx} 个指数"
-    else:
-        msg = f"已启动同步 {len(codes)} 只（含 {n_idx} 个指数）"
     return {
-        "job_id": job.id,
+        "job_id": job_id,
         "status": "running",
-        "total": len(codes),
-        "stocks": n_stk,
-        "indices": n_idx,
-        "message": msg,
+        "total": 0,
+        "stocks": 0,
+        "indices": 0,
+        "message": "已启动同步，正在后台获取股票列表…",
     }
 
 

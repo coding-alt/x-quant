@@ -12,26 +12,31 @@
 ## 启动
 
 ```bash
-# 后端（默认端口 8001，可用环境变量覆盖）
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-python run.py
-# 或: XQUANT_PORT=9000 python run.py
-
-# 前端
-cd frontend
-npm install
-npm run dev
+# 一键启动前后端（推荐）
+chmod +x start.sh   # 仅首次
+./start.sh
 ```
 
-打开 http://localhost:5173
+打开 http://127.0.0.1:5173 ，Ctrl+C 同时停止前后端。日志在 `data/logs/`。
+
+也可分开启动：
+
+```bash
+# 后端（默认端口 8001）
+cd backend
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python run.py
+
+# 前端
+cd frontend && npm install && npm run dev
+```
 
 ### 常用环境变量
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `XQUANT_HOST` | `127.0.0.1` | 监听地址 |
+| `XQUANT_HOST` | `127.0.0.1` | 后端监听地址 |
 | `XQUANT_PORT` | `8001` | 后端端口 |
-| `XQUANT_SYNC_WORKERS` | `8` | 全市场同步并发数 |
+| `XQUANT_FRONTEND_PORT` | `5173` | 前端端口（仅 `start.sh`） |
+| `XQUANT_SYNC_WORKERS` | `2` | 全市场同步并发数 |
