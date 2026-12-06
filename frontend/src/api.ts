@@ -47,6 +47,7 @@ export type SyncJob = {
     last_symbol?: string;
     last_name?: string;
     skipped?: number;
+    no_data?: number;
     incremental?: number;
     full?: number;
     fails?: { symbol?: string; error?: string }[];

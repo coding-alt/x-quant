@@ -10,10 +10,11 @@ import {
   Legend,
 } from "recharts";
 import { App as AntApp, DatePicker, Drawer, Select, Spin } from "antd";
-import { CloseOutlined, DeleteOutlined, EditOutlined, EyeOutlined } from "@ant-design/icons";
 import dayjs, { type Dayjs } from "dayjs";
 import { api, type BacktestListItem, type BacktestRun, type BacktestTrade, type ComputeJob, type DataStats, type Factor, type Metrics, type OverviewData, type Strategy, type SyncJob } from "./api";
 import { useThemeMode } from "./theme";
+import { Icon, type IconName } from "./components/Icon";
+import { LogoMark } from "./components/Logo";
 import { QuoteKlineChart } from "./QuoteKlineChart";
 import {
   directionLabel,
@@ -57,13 +58,13 @@ const QUOTE_RANGES: { key: QuoteRangeKey; label: string }[] = [
   { key: "all", label: "全部" },
 ];
 
-const NAV: { key: Page; label: string; icon: string }[] = [
-  { key: "overview", label: "概览", icon: "◎" },
-  { key: "screen", label: "策略选股", icon: "✦" },
-  { key: "backtest", label: "回测分析", icon: "📈" },
-  { key: "strategies", label: "策略工坊", icon: "🧭" },
-  { key: "factors", label: "因子管理", icon: "⚙" },
-  { key: "data", label: "数据管理", icon: "⛁" },
+const NAV: { key: Page; label: string; icon: IconName }[] = [
+  { key: "overview", label: "概览", icon: "layout" },
+  { key: "screen", label: "策略选股", icon: "target" },
+  { key: "backtest", label: "回测分析", icon: "chart-line" },
+  { key: "strategies", label: "策略工坊", icon: "sliders" },
+  { key: "factors", label: "因子管理", icon: "sigma" },
+  { key: "data", label: "数据管理", icon: "database" },
 ];
 
 const PAGE_META: Record<Page, { title: string; sub: string }> = {
@@ -170,15 +171,15 @@ export default function App() {
 
   const chartColors = useMemo(
     () => ({
-      grid: cssVar("--chart-grid", "#232c3d"),
-      axis: cssVar("--chart-axis", "#8b95ab"),
-      line: cssVar("--accent", "#38bdf8"),
-      bench: cssVar("--accent3", "#f59e0b"),
-      tipBg: cssVar("--tooltip-bg", "#131a26"),
-      tipBorder: cssVar("--border", "#232c3d"),
-      tipText: cssVar("--text", "#e8ecf4"),
-      up: cssVar("--up", "#f23645"),
-      down: cssVar("--down", "#0ecb81"),
+      grid: cssVar("--chart-grid", "#eef1f5"),
+      axis: cssVar("--chart-axis", "#8b95a7"),
+      line: cssVar("--accent", "#0052d9"),
+      bench: cssVar("--accent3", "#e39a00"),
+      tipBg: cssVar("--tooltip-bg", "#ffffff"),
+      tipBorder: cssVar("--border", "#e2e6ee"),
+      tipText: cssVar("--text", "#1a1f2b"),
+      up: cssVar("--up", "#e34d59"),
+      down: cssVar("--down", "#00a870"),
     }),
     [mode],
   );
@@ -1216,6 +1217,11 @@ export default function App() {
               <span>
                 跳过 <b className="mono">{fmtInt(d.skipped)}</b>
               </span>
+              {d.no_data ? (
+                <span>
+                  无数据 <b className="mono">{fmtInt(d.no_data)}</b>
+                </span>
+              ) : null}
               <span>
                 失败 <b className="mono">{fmtInt(d.fail)}</b>
               </span>
@@ -1234,31 +1240,26 @@ export default function App() {
     <div className="layout">
       <aside className="sidebar">
         <div className="brand">
-          <div className="logo">X</div>
+          <LogoMark size={38} className="logo" />
           <div>
             <div className="t1">x-quant</div>
             <div className="t2">量化研究台</div>
           </div>
         </div>
         {NAV.map((n) => (
-          <button key={n.key} className={`navitem ${page === n.key ? "active" : ""}`} onClick={() => setPage(n.key)}>
-            <span className="ic">{n.icon}</span>
+          <button
+            key={n.key}
+            type="button"
+            className={`navitem ${page === n.key ? "active" : ""}`}
+            onClick={() => setPage(n.key)}
+            aria-current={page === n.key ? "page" : undefined}
+          >
+            <span className="ic">
+              <Icon name={n.icon} size={18} />
+            </span>
             <span>{n.label}</span>
           </button>
         ))}
-        <div className="side-foot">
-          日频 · SQLite 真源
-          <br />
-          离线研究 · 无实盘网关
-          <br />
-          {fmtInt(stats?.stocks ?? stats?.instruments)} 只股票
-          {(stats?.indices ?? 0) > 0 ? (
-            <>
-              <br />
-              {fmtInt(stats?.indices)} 个指数
-            </>
-          ) : null}
-        </div>
       </aside>
 
       <div className="main">
@@ -1274,16 +1275,25 @@ export default function App() {
           </div>
           <button
             className="icon-btn"
+            type="button"
             title={mode === "dark" ? "切换浅色" : "切换深色"}
+            aria-label={mode === "dark" ? "切换浅色" : "切换深色"}
             onClick={toggle}
           >
-            {mode === "dark" ? "☀" : "☾"}
+            <Icon name={mode === "dark" ? "sun" : "moon"} size={18} />
           </button>
-          <button className="icon-btn" title="刷新" onClick={() => refresh()}>
-            ⟳
+          <button className="icon-btn" type="button" title="刷新" aria-label="刷新" onClick={() => refresh()}>
+            <Icon name="refresh" size={18} />
           </button>
-          <button className="icon-btn" title="全 A 同步" onClick={() => void syncData()} disabled={syncBusy || loading}>
-            {syncBusy ? "…" : "⇩"}
+          <button
+            className="icon-btn"
+            type="button"
+            title="全 A 同步"
+            aria-label="全 A 同步"
+            onClick={() => void syncData()}
+            disabled={syncBusy || loading}
+          >
+            <Icon name={syncBusy ? "loader" : "download"} size={18} className={syncBusy ? "spin" : undefined} />
           </button>
         </header>
 
@@ -1292,7 +1302,10 @@ export default function App() {
             <>
               <div className="kpis">
                 <div className="card kpi">
-                  <div className="k">标的数量</div>
+                  <div className="kpi-top">
+                    <div className="k">标的数量</div>
+                    <span className="kpi-ic"><Icon name="layers" size={16} /></span>
+                  </div>
                   <div className="v">{fmtInt(stats?.stocks ?? stats?.instruments)}</div>
                   <div className="d">
                     股票 {fmtInt(stats?.stocks ?? stats?.instruments)}
@@ -1300,7 +1313,10 @@ export default function App() {
                   </div>
                 </div>
                 <div className="card kpi">
-                  <div className="k">行情条数</div>
+                  <div className="kpi-top">
+                    <div className="k">行情条数</div>
+                    <span className="kpi-ic"><Icon name="database" size={16} /></span>
+                  </div>
                   <div className="v">{fmtInt(stats?.bars)}</div>
                   <div className="d">
                     {stats?.date_min && stats?.date_max
@@ -1309,21 +1325,30 @@ export default function App() {
                   </div>
                 </div>
                 <div className="card kpi">
-                  <div className="k">因子库</div>
+                  <div className="kpi-top">
+                    <div className="k">因子库</div>
+                    <span className="kpi-ic"><Icon name="sigma" size={16} /></span>
+                  </div>
                   <div className="v">{fmtInt(stats?.factors ?? factorCatalog.length)}</div>
                   <div className="d">Qlib + 自定义</div>
                 </div>
                 <div className="card kpi">
-                  <div className="k">最近回测年化</div>
+                  <div className="kpi-top">
+                    <div className="k">最近回测年化</div>
+                    <span className="kpi-ic"><Icon name="trend-up" size={16} /></span>
+                  </div>
                   <div className={`v ${metrics.annual_return != null ? "up" : ""}`}>{pct(metrics.annual_return)}</div>
                   <div className="d">夏普 {num(metrics.sharpe)}</div>
                 </div>
                 <div className="card kpi">
-                  <div className="k">数据源</div>
+                  <div className="kpi-top">
+                    <div className="k">数据源</div>
+                    <span className="kpi-ic"><Icon name="cloud" size={16} /></span>
+                  </div>
                   <div className="v" style={{ fontSize: 20 }}>
                     {sourceLabel}
                   </div>
-                  <div className="d">TDX 优先 · AK 兜底</div>
+                  <div className="d">多源自动降级</div>
                 </div>
               </div>
 
@@ -1463,7 +1488,7 @@ export default function App() {
                                 openQuote(r);
                               }}
                             >
-                              <EyeOutlined />
+                              <Icon name="eye" size={16} />
                             </button>
                           </td>
                         </tr>
@@ -1550,7 +1575,7 @@ export default function App() {
                                   openQuote(r);
                                 }}
                               >
-                                <EyeOutlined />
+                                <Icon name="eye" size={16} />
                               </button>
                             </td>
                           </tr>
@@ -1591,7 +1616,7 @@ export default function App() {
                         aria-label="关闭"
                         onClick={() => setQuoteOpen(false)}
                       >
-                        <CloseOutlined />
+                        <Icon name="close" size={16} />
                       </button>
                     </div>
                   ) : (
@@ -1662,6 +1687,44 @@ export default function App() {
                           </span>
                         </div>
                         <QuoteKlineChart data={quoteSeries} colors={chartColors} />
+                      </div>
+
+                      <div className="quote-table-head" style={{ marginTop: 2 }}>
+                        <h4>最近 20 个交易日</h4>
+                        <span className="muted2">价格：元 · 成交量：手</span>
+                      </div>
+                      <div className="quote-table">
+                        <table className="data">
+                          <thead>
+                            <tr>
+                              <th>日期</th>
+                              <th>开盘</th>
+                              <th>最高</th>
+                              <th>最低</th>
+                              <th>收盘</th>
+                              <th>成交量</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {quoteBars
+                              .slice(-20)
+                              .reverse()
+                              .map((b, i, arr) => {
+                                const prev = arr[i + 1];
+                                const up = prev ? b.close >= prev.close : b.close >= b.open;
+                                return (
+                                  <tr key={b.trade_date}>
+                                    <td className="mono">{b.trade_date}</td>
+                                    <td>{b.open.toFixed(2)}</td>
+                                    <td>{b.high.toFixed(2)}</td>
+                                    <td>{b.low.toFixed(2)}</td>
+                                    <td className={up ? "ret-up" : "ret-dn"}>{b.close.toFixed(2)}</td>
+                                    <td className="mono">{fmtInt(Math.round(b.volume))}</td>
+                                  </tr>
+                                );
+                              })}
+                          </tbody>
+                        </table>
                       </div>
                     </>
                   ) : (
@@ -1787,7 +1850,7 @@ export default function App() {
                                 aria-label="编辑"
                                 onClick={() => startEditFactor(f)}
                               >
-                                <EditOutlined />
+                                <Icon name="edit" size={16} />
                               </button>
                               <button
                                 type="button"
@@ -1796,7 +1859,7 @@ export default function App() {
                                 aria-label="删除"
                                 onClick={() => deleteFactor(f)}
                               >
-                                <DeleteOutlined />
+                                <Icon name="trash" size={16} />
                               </button>
                             </div>
                           )}
@@ -1892,7 +1955,7 @@ export default function App() {
                                 aria-label="编辑"
                                 onClick={() => startEditStrategy(s)}
                               >
-                                <EditOutlined />
+                                <Icon name="edit" size={16} />
                               </button>
                               <button
                                 type="button"
@@ -1901,7 +1964,7 @@ export default function App() {
                                 aria-label="删除"
                                 onClick={() => removeStrategy(s.id)}
                               >
-                                <DeleteOutlined />
+                                <Icon name="trash" size={16} />
                               </button>
                             </div>
                           </td>
@@ -1988,7 +2051,7 @@ export default function App() {
                                   aria-label={`移除 ${name}`}
                                   onClick={onClose}
                                 >
-                                  ×
+                                  <Icon name="close" size={12} />
                                 </button>
                               ) : null}
                             </span>
@@ -2213,7 +2276,7 @@ export default function App() {
                                 aria-label="查看"
                                 onClick={() => viewBacktest(h.id)}
                               >
-                                <EyeOutlined />
+                                <Icon name="eye" size={16} />
                               </button>
                               <button
                                 type="button"
@@ -2222,7 +2285,7 @@ export default function App() {
                                 aria-label="删除"
                                 onClick={() => deleteBacktest(h.id)}
                               >
-                                <DeleteOutlined />
+                                <Icon name="trash" size={16} />
                               </button>
                             </div>
                           </div>
