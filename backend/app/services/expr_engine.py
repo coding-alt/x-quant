@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import threading
 from typing import Any
 
 import numpy as np
@@ -195,6 +196,24 @@ def _rewrite(expr: str) -> str:
     return expr
 
 
+# 表达式 AST 可复用：同一因子在 5000+ 标的上会被反复求值，
+# 旧实现每个标的都重新正则替换 + ast.parse（数十万次），这里只解析一次。
+_PARSE_CACHE: dict[str, ast.Expression] = {}
+_PARSE_LOCK = threading.Lock()
+
+
+def _parse_expression(expr: str) -> ast.Expression:
+    tree = _PARSE_CACHE.get(expr)
+    if tree is not None:
+        return tree
+    tree = ast.parse(_rewrite(expr), mode="eval")
+    with _PARSE_LOCK:
+        if len(_PARSE_CACHE) > 4096:
+            _PARSE_CACHE.clear()
+        _PARSE_CACHE[expr] = tree
+    return tree
+
+
 class _SafeEval(ast.NodeVisitor):
     ALLOWED_FUNCS = {
         "feature",
@@ -300,8 +319,7 @@ def eval_expression(expr: str, df: pd.DataFrame) -> pd.Series:
         data = df.copy(deep=False)
         data["vwap"] = data["close"]
     env = _Env(data)
-    rewritten = _rewrite(expr)
-    tree = ast.parse(rewritten, mode="eval")
+    tree = _parse_expression(expr)
     value = _SafeEval(env).visit(tree)
     if not isinstance(value, pd.Series):
         value = pd.Series(value, index=data.index)
@@ -346,11 +364,8 @@ def eval_on_panel(expr: str, panel: pd.DataFrame, on_progress=None) -> pd.DataFr
 
     dates = np.concatenate(chunks_dt)
     values = np.concatenate(chunks_val)
-    symbols_out = np.empty(values.shape[0], dtype=object)
-    offset = 0
-    for sym, n in zip(chunks_sym, chunks_len):
-        symbols_out[offset : offset + n] = sym
-        offset += n
+    # 用 np.repeat 在 C 层铺开代码，替代逐标的 Python 切片赋值
+    symbols_out = np.repeat(np.asarray(chunks_sym, dtype=object), np.asarray(chunks_len))
 
     return pd.DataFrame(
         {

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, Float, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -13,17 +13,25 @@ class Instrument(Base):
     symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
     name: Mapped[str] = mapped_column(String(64), default="")
     market: Mapped[str] = mapped_column(String(8), default="SZ")
-    kind: Mapped[str] = mapped_column(String(16), default="stock")  # stock / index
+    kind: Mapped[str] = mapped_column(String(16), default="stock", index=True)  # stock / index
+    board: Mapped[str] = mapped_column(String(16), default="", index=True)  # main/chinext/star/bse
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now_cn)
 
 
 class DailyBar(Base):
     __tablename__ = "daily_bars"
-    __table_args__ = (UniqueConstraint("symbol", "trade_date", name="uq_bar"),)
+    # 只保留两个真正有用的索引：
+    # - uq_bar(symbol, trade_date)：覆盖按标的取区间，也是 symbol 单列前缀
+    # - (trade_date, symbol)：覆盖按日期扫描，也是 trade_date 单列前缀
+    # 原来的 ix_symbol / ix_trade_date 完全冗余，只会拖慢写入、放大库体积。
+    __table_args__ = (
+        UniqueConstraint("symbol", "trade_date", name="uq_bar"),
+        Index("ix_daily_bars_trade_date_symbol", "trade_date", "symbol"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    symbol: Mapped[str] = mapped_column(String(16), index=True)
-    trade_date: Mapped[str] = mapped_column(String(10), index=True)
+    symbol: Mapped[str] = mapped_column(String(16))
+    trade_date: Mapped[str] = mapped_column(String(10))
     open: Mapped[float] = mapped_column(Float)
     high: Mapped[float] = mapped_column(Float)
     low: Mapped[float] = mapped_column(Float)

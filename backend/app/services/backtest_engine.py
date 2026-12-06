@@ -10,13 +10,14 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..models import BacktestRun, FactorDef, Instrument, StrategyDef
+from . import polars_engine
 from .data_hub import load_panel
-from .expr_engine import eval_on_panel
+from .factor_cache import factor_cache
 from .universe import resolve_boards
 
 logger = logging.getLogger(__name__)
@@ -98,6 +99,30 @@ def _cross_contrib(part: pd.DataFrame, col: str, weight: float) -> pd.DataFrame:
     )
 
 
+def _cross_contrib_arrays(
+    values: np.ndarray,
+    date_positions: list[np.ndarray],
+    weight: float,
+) -> np.ndarray:
+    """与旧 `_cross_contrib` 逐值对齐的截面 z-score（numpy，按日期分组）。"""
+    out = np.empty(values.shape[0], dtype=np.float32)
+    w = float(weight)
+    for idx in date_positions:
+        v = values[idx]
+        nanmask = np.isnan(v)
+        k = int(v.size - int(nanmask.sum()))
+        mu = np.float32(np.nanmean(v)) if k >= 1 else np.float32(np.nan)
+        sd = np.float32(np.nanstd(v, ddof=1)) if k >= 2 else np.float32(np.nan)
+        if np.isfinite(sd) and sd > 0:
+            c = (v - mu) / sd
+            c = np.where(nanmask, np.nan, c)
+        else:
+            # 截面不足 2 个样本 / 方差为 0：退化为原值（缺失记 0），与 pandas 语义一致
+            c = np.where(nanmask, 0.0, v)
+        out[idx] = (c * w).astype(np.float32)
+    return out
+
+
 def _score_panel(
     db: Session,
     factor_names: list[str],
@@ -139,49 +164,99 @@ def _score_panel(
     if len(weights) != len(factor_names):
         raise ValueError("weights 与 factor_names 长度不一致")
 
-    # 逐因子计算 → 截面贡献 → 累加，避免同时驻留多因子宽表
-    score: pd.DataFrame | None = None
-    span = max(progress_to - progress_from - 15, 10)
-    for i, (name, w) in enumerate(zip(factor_names, weights)):
-        fac = db.query(FactorDef).filter(FactorDef.name == name).one_or_none()
-        if fac is None:
-            raise ValueError(f"因子不存在: {name}")
-        pct = progress_from + 8 + int(span * (i / max(len(factor_names), 1)))
-        progress(pct, "factor", f"计算因子 {name}（{i + 1}/{len(factor_names)}）…")
-        part = eval_on_panel(
-            fac.expression,
-            panel,
-            on_progress=lambda p, msg, _n=name: progress(
-                pct + int((span / max(len(factor_names), 1)) * p / 100),
-                "factor",
-                f"因子 {_n}：{msg}",
-            ),
-        )
-        part = part.rename(columns={"value": name})
-        if score_start:
-            part = part[part["trade_date"] >= pd.to_datetime(score_start)]
-        if score_end:
-            part = part[part["trade_date"] <= pd.to_datetime(score_end)]
-        if part.empty:
-            del part
-            continue
-        contrib = _cross_contrib(part, name, float(w))
-        del part
-        if score is None:
-            score = contrib
-        else:
-            score = score.merge(contrib, on=["symbol", "trade_date"], how="outer", suffixes=("", "_n"))
-            # NaN 传播语义与「先 outer 再逐列加」一致
-            score["score"] = score["score"] + score["score_n"]
-            score.drop(columns=["score_n"], inplace=True)
-            del contrib
-        gc.collect()
+    # 一次查出所有因子表达式，避免逐因子查询
+    defs = {
+        f.name: f.expression
+        for f in db.execute(select(FactorDef).where(FactorDef.name.in_(factor_names)))
+        .scalars()
+        .all()
+    }
+    for n in factor_names:
+        if n not in defs:
+            raise ValueError(f"因子不存在: {n}")
 
-    if score is None or score.empty:
+    # 只对评分区间做截面合成；因子仍在完整面板（含预热）上计算
+    date_series = panel["trade_date"]
+    mask = None
+    if score_start:
+        mask = date_series >= pd.to_datetime(score_start)
+    if score_end:
+        m2 = date_series <= pd.to_datetime(score_end)
+        mask = m2 if mask is None else (mask & m2)
+    pos_arr = np.arange(len(panel)) if mask is None else np.flatnonzero(mask.to_numpy())
+    if pos_arr.size == 0:
         return pd.DataFrame()
+    sub = panel.iloc[pos_arr]
+    date_positions = [np.asarray(v) for v in sub.groupby("trade_date", sort=False).indices.values()]
+    keys_out = sub[["symbol", "trade_date"]].reset_index(drop=True)
+    keys_out["symbol"] = keys_out["symbol"].astype(str)
 
-    progress(progress_to, "cross", f"因子得分合成完成（{score['trade_date'].nunique()} 个交易日）")
-    return score.reset_index(drop=True)
+    panel_key = str(panel.attrs.get("panel_key") or "")
+    engine_mode = str(getattr(settings, "factor_engine", "auto") or "auto").lower()
+    plf = None
+    if engine_mode != "pandas":
+        try:
+            plf = polars_engine.panel_to_polars(panel)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("面板转 Polars 失败，回退 pandas: %s", e)
+            engine_mode = "pandas"
+            plf = None
+
+    acc = np.zeros(pos_arr.size, dtype=np.float32)
+    ok = np.ones(pos_arr.size, dtype=bool)
+    span = max(progress_to - progress_from - 15, 10)
+    n_factors = max(len(factor_names), 1)
+    used = {"polars": 0, "pandas": 0, "cache": 0, "skipped": 0}
+    factors_done = 0
+
+    for i, (name, w) in enumerate(zip(factor_names, weights)):
+        pct = progress_from + 8 + int(span * (i / n_factors))
+        # 缓存键包含表达式：自定义因子改表达式后不会命中旧值
+        ck = (panel_key, f"{name}\x00{defs[name]}") if panel_key else None
+        values = factor_cache.get(ck) if ck else None
+        from_cache = values is not None
+        if from_cache:
+            used["cache"] += 1
+            progress(pct, "factor", f"计算因子 {name}（{i + 1}/{n_factors} · 缓存命中）…")
+        else:
+            progress(pct, "factor", f"计算因子 {name}（{i + 1}/{n_factors}）…")
+            values, engine_used = polars_engine.eval_values_or_fallback(
+                defs[name],
+                panel,
+                plf,
+                engine=engine_mode,
+                on_progress=lambda p, msg, _n=name: progress(
+                    pct + int((span / n_factors) * p / 100),
+                    "factor",
+                    f"因子 {_n}：{msg}",
+                ),
+            )
+            if values is not None and ck is not None and len(values) == len(panel):
+                factor_cache.put(ck, values)
+            used[engine_used] = used.get(engine_used, 0) + 1
+
+        if values is None or len(values) != len(panel):
+            used["skipped"] += 1
+            logger.warning("因子 %s 计算为空，已跳过", name)
+            continue
+
+        contrib = _cross_contrib_arrays(values[pos_arr], date_positions, w)
+        # 任一因子贡献为 NaN → 最终得分 NaN（与原 `Series.add` 语义一致）
+        ok &= ~np.isnan(contrib)
+        acc += np.where(np.isnan(contrib), np.float32(0.0), contrib).astype(np.float32)
+        factors_done += 1
+
+    if factors_done == 0:
+        return pd.DataFrame()
+    out = keys_out
+    out["score"] = np.where(ok, acc, np.nan).astype(np.float32)
+    progress(
+        progress_to,
+        "cross",
+        f"因子得分合成完成（{out['trade_date'].nunique()} 个交易日 · "
+        f"polars {used['polars']} / pandas {used['pandas']} / 缓存 {used['cache']}）",
+    )
+    return out
 
 
 def run_topk_backtest(

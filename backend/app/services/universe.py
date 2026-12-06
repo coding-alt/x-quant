@@ -45,6 +45,30 @@ BOARD_BY_KEY: dict[str, BoardDef] = {b.key: b for b in BOARDS}
 DEFAULT_BACKTEST_BOARDS: tuple[str, ...] = ("main", "chinext", "star")
 
 
+def board_of(symbol: str) -> str:
+    """按号段返回板块 key；指数 / 未知返回空串。"""
+    s = str(symbol or "")
+    if "." in s:
+        return ""
+    for b in BOARDS:
+        for p in b.patterns:
+            if s.startswith(p[:-1]):
+                return b.key
+    return ""
+
+
+def boards_for_keys(keys: list[str] | None) -> list[str]:
+    """过滤掉未知 key，保持顺序去重。"""
+    if not keys:
+        return []
+    out: list[str] = []
+    for k in keys:
+        if k in BOARD_BY_KEY and k not in out:
+            out.append(k)
+    return out
+
+
+
 def list_boards() -> list[dict]:
     return [{"key": b.key, "label": b.label, "patterns": list(b.patterns)} for b in BOARDS]
 

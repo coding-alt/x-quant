@@ -3,6 +3,7 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from .api import data, factors, strategies
 from .config import settings
@@ -41,6 +42,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# 因子目录 / K 线等 JSON 体积较大，压缩后前端首屏明显更快
+app.add_middleware(GZipMiddleware, minimum_size=2048)
 app.include_router(data.router)
 app.include_router(factors.router)
 app.include_router(strategies.router)
@@ -48,4 +51,6 @@ app.include_router(strategies.router)
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "app": settings.app_name}
+    from .services.tdx_client import tdx_client
+
+    return {"status": "ok", "app": settings.app_name, "tdx": tdx_client.status()}

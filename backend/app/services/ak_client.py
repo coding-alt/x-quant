@@ -1,9 +1,20 @@
-"""akshare 数据源（通达信失败时兜底）。"""
+"""akshare 数据源（最后兜底）。
+
+注意：akshare 内部有若干接口使用 `py_mini_racer`（V8）。V8 的 address pool 在
+同一进程内只能初始化一次，多线程并发 new `MiniRacer()` 会让 libmini_racer 直接
+FATAL abort（见 backend.log 的 `address_pool_manager.cc(67)`）。
+
+因此这里：
+1. 指数日线不再走 akshare 的 `stock_zh_index_daily`（那正是崩溃点）。
+2. 所有 akshare 调用串行化（全局锁），彻底消除并发初始化 V8 的可能。
+3. 个股/指数优先走纯 HTTP 源（http_source），akshare 仅作为最后一级兜底。
+"""
 
 from __future__ import annotations
 
 import logging
 import re
+import threading
 from datetime import datetime
 
 import pandas as pd
@@ -13,37 +24,48 @@ logger = logging.getLogger(__name__)
 _CODE_RE = re.compile(r"^\d{6}$")
 DEFAULT_START = "2010-01-01"
 
+# 串行化所有 akshare 调用，避免 V8 并发初始化崩溃
+_AK_LOCK = threading.RLock()
+
+_OUT_COLS = ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "source"]
+
 
 def fetch_kline(
     symbol: str,
     lookback_days: int = 0,
     start_date: str | None = None,
 ) -> pd.DataFrame:
-    import akshare as ak
+    with _AK_LOCK:
+        try:
+            import akshare as ak
+        except Exception as e:  # pragma: no cover
+            logger.warning("akshare 导入失败: %s", e)
+            return pd.DataFrame(columns=_OUT_COLS)
 
-    end = datetime.now()
-    if start_date:
-        start_s = start_date.replace("-", "")[:8]
-    elif lookback_days and lookback_days > 0:
-        start_s = (end - pd.Timedelta(days=int(lookback_days * 1.6))).strftime("%Y%m%d")
-    else:
-        start_s = DEFAULT_START.replace("-", "")
-    end_s = end.strftime("%Y%m%d")
+        end = datetime.now()
+        if start_date:
+            start_s = start_date.replace("-", "")[:8]
+        elif lookback_days and lookback_days > 0:
+            start_s = (end - pd.Timedelta(days=int(lookback_days * 1.6))).strftime("%Y%m%d")
+        else:
+            start_s = DEFAULT_START.replace("-", "")
+        end_s = end.strftime("%Y%m%d")
 
-    try:
-        df = ak.stock_zh_a_hist(
-            symbol=symbol,
-            period="daily",
-            start_date=start_s,
-            end_date=end_s,
-            adjust="qfq",
-        )
-    except Exception as e:
-        logger.warning("akshare fetch failed %s: %s", symbol, e)
-        return pd.DataFrame()
+        try:
+            # 不复权：与通达信（raw）口径一致，避免增量时复权因子跳变
+            df = ak.stock_zh_a_hist(
+                symbol=symbol,
+                period="daily",
+                start_date=start_s,
+                end_date=end_s,
+                adjust="",
+            )
+        except Exception as e:
+            logger.debug("akshare fetch failed %s: %s", symbol, e)
+            return pd.DataFrame(columns=_OUT_COLS)
 
     if df is None or df.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=_OUT_COLS)
 
     rename = {
         "日期": "trade_date",
@@ -60,8 +82,7 @@ def fetch_kline(
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df["symbol"] = symbol
     df["source"] = "akshare"
-    cols = ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "source"]
-    out = df[cols].dropna()
+    out = df[_OUT_COLS].dropna()
     if start_date:
         out = out[out["trade_date"] >= start_date[:10]]
     return out.reset_index(drop=True)
@@ -72,35 +93,40 @@ def fetch_index_kline(
     lookback_days: int = 0,
     start_date: str | None = None,
 ) -> pd.DataFrame:
-    """拉取指数日线。symbol 形如 000300.SH。"""
-    import akshare as ak
+    """指数日线兜底：先东财直连，再腾讯，最后才是 akshare。
 
-    from .indices import to_ak_index_symbol
+    这里绝不调用 akshare 的 `stock_zh_index_daily`（它正是 V8 崩溃来源）。
+    """
+    from .http_source import http_client
 
-    ak_sym = to_ak_index_symbol(symbol)
-    try:
-        df = ak.stock_zh_index_daily(symbol=ak_sym)
-    except Exception as e:
-        logger.warning("akshare index fetch failed %s (%s): %s", symbol, ak_sym, e)
-        return pd.DataFrame()
+    for fetch in (
+        lambda: http_client.fetch_eastmoney_kline(symbol, start_date=start_date),
+        lambda: http_client.fetch_tencent_kline(symbol, start_date=start_date),
+    ):
+        try:
+            df = fetch()
+            if df is not None and not df.empty:
+                return df
+        except Exception as e:  # noqa: BLE001
+            logger.debug("index http fallback failed %s: %s", symbol, e)
+
+    with _AK_LOCK:
+        try:
+            import akshare as ak
+
+            from .indices import to_ak_index_symbol
+
+            df = ak.stock_zh_index_daily_tx(symbol=to_ak_index_symbol(symbol))
+        except Exception as e:
+            logger.debug("akshare index fetch failed %s: %s", symbol, e)
+            return pd.DataFrame(columns=_OUT_COLS)
 
     if df is None or df.empty:
-        return pd.DataFrame()
-
-    # 兼容 date / 日期
+        return pd.DataFrame(columns=_OUT_COLS)
     if "date" in df.columns:
         df = df.rename(columns={"date": "trade_date"})
     elif "日期" in df.columns:
-        df = df.rename(
-            columns={
-                "日期": "trade_date",
-                "开盘": "open",
-                "收盘": "close",
-                "最高": "high",
-                "最低": "low",
-                "成交量": "volume",
-            }
-        )
+        df = df.rename(columns={"日期": "trade_date"})
     df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y-%m-%d")
     for c in ("open", "high", "low", "close", "volume"):
         if c in df.columns:
@@ -111,12 +137,9 @@ def fetch_index_kline(
         df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
     df["symbol"] = symbol
     df["source"] = "akshare"
-    cols = ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "source"]
-    out = df[cols].dropna(subset=["trade_date", "close"])
+    out = df[_OUT_COLS].dropna(subset=["trade_date", "close"])
     cut = (start_date or DEFAULT_START)[:10]
     out = out[out["trade_date"] >= cut]
-    if lookback_days and lookback_days > 0 and not start_date:
-        out = out.tail(lookback_days)
     return out.reset_index(drop=True)
 
 
@@ -126,18 +149,14 @@ def fetch_spot_names() -> dict[str, str]:
 
 
 def list_a_share_universe() -> list[dict]:
-    """全市场 A 股代码（沪/深/北，含主板/创业板/科创板）。"""
-    import akshare as ak
-
-    try:
-        df = ak.stock_info_a_code_name()
-    except Exception as e:
-        logger.warning("akshare stock_info_a_code_name failed: %s", e)
+    """全市场 A 股代码（沪/深/北）。"""
+    with _AK_LOCK:
         try:
-            spot = ak.stock_zh_a_spot_em()
-            df = spot[["代码", "名称"]].rename(columns={"代码": "code", "名称": "name"})
-        except Exception as e2:
-            logger.warning("akshare spot fallback failed: %s", e2)
+            import akshare as ak
+
+            df = ak.stock_info_a_code_name()
+        except Exception as e:
+            logger.warning("akshare stock_info_a_code_name failed: %s", e)
             return []
 
     code_col = "code" if "code" in df.columns else ("代码" if "代码" in df.columns else None)
